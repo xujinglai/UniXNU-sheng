@@ -317,6 +317,21 @@ PY
   fi
 }
 
+# Dual-boot isolation: point ShengUfs at the dedicated "unixnu" GPT partition instead of Android "userdata".
+python3 - "$DEVICE/drivers/ShengUfs/RootLayout.h" <<'PY'
+import sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+text = p.read_text(encoding='utf-8')
+old = 'static const char wanted[] = "userdata";'
+new = 'static const char wanted[] = "unixnu";'
+if old in text:
+    text = text.replace(old, new, 1)
+    p.write_text(text, encoding='utf-8')
+assert new in p.read_text(encoding='utf-8'), f'Failed to patch {p} for unixnu partition'
+PY
+
 run_unixnu "${RELEASE_ARGS[@]}"
 
 # Resolve active work directory and emit explicit boot-<ram>gb.img target(s).
