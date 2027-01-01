@@ -214,7 +214,6 @@ static bool gFailSuperStart = false;
 static bool gFailPageListAlloc = false;
 static IOOptionBits gSuperRegOptions = 0x5au;
 static std::atomic<bool> gDpReadyAtBoot{false};
-static std::atomic<bool> gFailFirstPlug{false};
 static std::atomic<void *> gHotplugCbCtx{nullptr};
 
 class IOMobileFramebufferLegacy : public IOService {
@@ -248,7 +247,6 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     bool connected = false;
     bool serviceRegistered_ = false;
     bool allowServiceRegister_ = false;
-    bool hotplugRetryArmed = false;
     IOOptionBits deferredRegOptions_ = 0;
     uint64_t *pageList = nullptr;
 
@@ -282,28 +280,15 @@ public:
         IOService::registerService(options);
     }
 
-    bool handleHotplugOnGate(bool plug) {
+    void handleHotplugOnGate(bool plug) {
         if (plug) {
-            if (connected) return true;
-            if (gFailFirstPlug.exchange(false, std::memory_order_acq_rel)) {
-                hotplugRetryArmed = true;
-                return false;
-            }
+            if (connected) return;
             connected = true;
-            hotplugRetryArmed = false;
             allowServiceRegister_ = true;
             ensureServiceRegistered(deferredRegOptions_);
         } else {
-            hotplugRetryArmed = false;
             connected = false;
         }
-        return true;
-    }
-
-    bool retryPendingPlug() {
-        if (!hotplugRetryArmed) return false;
-        hotplugRetryArmed = false;
-        return handleHotplugOnGate(true);
     }
 
     bool start(IOService *provider) override {
@@ -428,7 +413,6 @@ struct HarnessFixture {
         gFailPageListAlloc = false;
         gSuperRegOptions = 0x5au;
         gDpReadyAtBoot.store(false, std::memory_order_release);
-        gFailFirstPlug.store(false, std::memory_order_release);
         gHotplugCbCtx.store(nullptr, std::memory_order_release);
         gRegisteredFbServices.store(1u, std::memory_order_release); // Built-in panel registered (Act_FB = 1)
 
@@ -590,26 +574,6 @@ static void testStartFailuresRollbackCleanly() {
     }
 }
 
-static void testTransientPlugCallbackIsRetried() {
-    HarnessFixture fx;
-    gDpReadyAtBoot.store(true, std::memory_order_release);
-    gFailFirstPlug.store(true, std::memory_order_release);
-
-    // The first callback can race boot clocks/resources. It must not consume the only
-    // hotplug edge: service registration stays deferred and the retry completes it.
-    CHECK(sheng_ext_display_attach() == 0);
-    CHECK(!sheng_ext_display_is_registered());
-    CHECK(!hasDispext0InDt());
-    CHECK(countRefFb() == 1u && gRegisteredFbServices.load() == 1u);
-
-    auto *ext = static_cast<ShengExternalDisplay *>(activeExternalDisplay);
-    CHECK(ext->retryPendingPlug());
-    CHECK(sheng_ext_display_is_registered());
-    CHECK(hasDispext0InDt());
-    CHECK(countRefFb() == 2u && gRegisteredFbServices.load() == 2u);
-    CHECK(ext->regCalls == 1u);
-}
-
 } // namespace mock_iokit
 
 int main() {
@@ -619,7 +583,6 @@ int main() {
     mock_iokit::testDpAlwaysRegOverride();
     mock_iokit::testAlreadyPluggedBootAndConcurrentHotplug();
     mock_iokit::testStartFailuresRollbackCleanly();
-    mock_iokit::testTransientPlugCallbackIsRetried();
     CHECK(mock_iokit::gLiveObjects.load() == baseLive);
     for (mock_iokit::IOLock *l : mock_iokit::gAllLocks) delete l;
     mock_iokit::gAllLocks.clear();

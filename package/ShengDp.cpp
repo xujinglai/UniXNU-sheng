@@ -2258,14 +2258,13 @@ void sheng_dp_set_hotplug_cb_ex(ShengDpHotplugCb cb, void *ctx,
     st->hotplugRelease = release_cb;
     if (!++st->hotplugEventSeq) ++st->hotplugEventSeq;
     if (!cb || ownerChanged) st->hotplugReported = false;
-    const bool alreadyReady = (cb != nullptr && !st->hotplugReported &&
-                               sheng_dp_hotplug_ready_for_display(
-                                   st->dpLevel, st->systemSleeping ? 1u : 0u,
-                                   st->dpuStopping ? 1u : 0u, st->pendingTeardown ? 1u : 0u,
-                                   st->snap.trained, st->snap.dp_active,
-                                   st->snap.tpg_enabled, st->snap.dpcd_ok,
+    const bool alreadyReady = (cb != nullptr && !st->systemSleeping && !st->dpuStopping &&
+                               !st->pendingTeardown && st->dpLevel >= 3u &&
+                               st->snap.trained != 0u && st->snap.dp_active != 0u &&
+                               !st->snap.tpg_enabled && !st->hotplugReported &&
+                               sheng_dp_sink_ready_for_display(st->dpLevel, st->snap.dpcd_ok,
                                    st->snap.dpcd.downstream_present, st->snap.sink_count,
-                                   st->snap.edid.valid, st->snap.edid.mode_count) != 0);
+                                   st->snap.edid.valid, st->snap.edid.mode_count, 0) != 0);
     if (alreadyReady) {
         st->hotplugReported = true;
         if (!++st->hotplugEventSeq) ++st->hotplugEventSeq;
@@ -2276,40 +2275,6 @@ void sheng_dp_set_hotplug_cb_ex(ShengDpHotplugCb cb, void *ctx,
         cb(true, ctx);
         if (release_cb) release_cb(ctx);
     }
-}
-
-// Re-deliver a live plug event to its owning display. This is used by the display's
-// work-loop retry timer: the initial callback can arrive before panel clocks or DPU
-// resources are ready, and a one-shot callback would otherwise be lost forever while
-// the deferred framebuffer service remains unregistered. Each replay gets a fresh
-// event token so an older queued action cannot win the race against the retry.
-bool sheng_dp_replay_hotplug(void *ctx) {
-    ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
-    if (!st || !st->lock || !ctx) return false;
-    ShengDpHotplugCb cb = nullptr;
-    ShengDpHotplugRefCb rel = nullptr;
-    bool replay = false;
-    IOLockLock(st->lock);
-    if (st->hotplugCb && st->hotplugCtx == ctx &&
-        sheng_dp_hotplug_ready_for_display(
-            st->dpLevel, st->systemSleeping ? 1u : 0u,
-            st->dpuStopping ? 1u : 0u, st->pendingTeardown ? 1u : 0u,
-            st->snap.trained, st->snap.dp_active, st->snap.tpg_enabled,
-            st->snap.dpcd_ok, st->snap.dpcd.downstream_present, st->snap.sink_count,
-            st->snap.edid.valid, st->snap.edid.mode_count) != 0) {
-        st->hotplugReported = true;
-        if (!++st->hotplugEventSeq) ++st->hotplugEventSeq;
-        cb = st->hotplugCb;
-        rel = st->hotplugRelease;
-        if (st->hotplugRetain) st->hotplugRetain(ctx);
-        replay = true;
-    }
-    IOLockUnlock(st->lock);
-    if (replay) {
-        cb(true, ctx);
-        if (rel) rel(ctx);
-    }
-    return replay;
 }
 
 void sheng_dp_set_hotplug_cb(ShengDpHotplugCb cb, void *ctx) {
