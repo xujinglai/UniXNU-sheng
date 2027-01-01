@@ -1191,6 +1191,21 @@ static inline int sheng_dp_sink_ready_for_display(uint8_t dp_level, uint8_t dpcd
     return 1;
 }
 
+// A registered external-display callback may safely be (re)invoked for a live DP sink.
+// Keep this stricter than sheng_dp_is_ready(): registering or scheduling a callback while
+// PM is sleeping or hardware is being torn down would consume the one-shot hotplug edge.
+static inline int sheng_dp_hotplug_ready_for_display(
+    uint8_t dp_level, uint8_t system_sleeping, uint8_t dpu_stopping, uint8_t pending_teardown,
+    uint8_t trained, uint8_t dp_active, uint8_t tpg_enabled,
+    uint8_t dpcd_ok, uint8_t downstream_present, uint8_t sink_count,
+    uint8_t edid_valid, uint8_t edid_mode_count)
+{
+    if (system_sleeping || dpu_stopping || pending_teardown || dp_level < 3u ||
+        !trained || !dp_active || tpg_enabled) return 0;
+    return sheng_dp_sink_ready_for_display(dp_level, dpcd_ok, downstream_present, sink_count,
+                                           edid_valid, edid_mode_count, 0);
+}
+
 static inline int sheng_dp_edid_checksum_ok(const uint8_t block[128])
 {
     if (!block) return 0;

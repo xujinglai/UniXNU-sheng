@@ -123,6 +123,7 @@ for marker in (
     'sheng_dp_sleep_quiesce',
     'sheng_dp_sleep_wake',
     'sheng_dp_sink_ready_for_display',
+    'sheng_dp_hotplug_ready_for_display',
     'sheng_ext_underrun_count',
     '0x00000011u',
     'dpQuiesceLinkLocked',
@@ -131,6 +132,7 @@ for marker in (
     'sheng_dp_hotplug_owner',
     'sheng_dp_hotplug_token',
     'sheng_dp_hotplug_current',
+    'sheng_dp_replay_hotplug',
     'sheng_dp_clear_hotplug_cb',
     'dbg ctl1=%x/%x/%x/%x i0=%x/%x',
 ):
@@ -180,8 +182,13 @@ for marker in (
     'native_legacy_hotplug_notify',
     'sheng_dp_hotplug_token',
     'sheng_dp_hotplug_current',
+    'sheng_dp_replay_hotplug',
     'sheng_dp_set_hotplug_cb_ex',
     'sheng_dp_clear_hotplug_cb',
+    'hotplugRetryTimer',
+    'hotplugRetryFired',
+    'scheduleHotplugRetry',
+    'resetHotplugRetry',
     'tryStopDpuAndReleaseSlots',
     'directSlotMatchesUbwc',
     'extCleanDcachePoC',
@@ -208,6 +215,14 @@ for marker in (
 ensure_fn = ext_src[ext_src.index('void ensureServiceRegistered('):ext_src.index('bool start(IOService *provider)')]
 if ensure_fn.index('sheng_ext_display_publish_dt()') > ensure_fn.index('IOService::registerService(options)'):
     raise SystemExit('FAIL: ensureServiceRegistered() must publish dispext0 in gIODTPlane BEFORE IOService::registerService()')
+retry_fn = ext_src[ext_src.index('void scheduleHotplugRetry()'):ext_src.index('static void hotplugRetryFired(')]
+if 'setTimeoutMS(hotplugRetryDelayMs)' not in retry_fn or '> 1000' not in retry_fn:
+    raise SystemExit('FAIL: hotplug retry must use bounded exponential backoff')
+if 'if (!display->handleHotplugOnGate(wantPlug) && wantPlug)' not in ext_src:
+    raise SystemExit('FAIL: failed plug callback must arm the work-loop retry timer')
+start_fn = ext_src[ext_src.index('bool start(IOService *provider) override'):ext_src.index('void registerService(IOOptionBits options = 0) override')]
+if start_fn.index('sheng_dp_set_hotplug_cb_ex(') > start_fn.index('if (!connected && sheng_dp_is_ready()) scheduleHotplugRetry()'):
+    raise SystemExit('FAIL: DP-ready boot replay check must run after callback registration')
 board_toml = (ROOT / 'board.toml').read_text()
 if '"dp=3"' not in board_toml:
     raise SystemExit('FAIL: board.toml macOS kernel_args missing "dp=3"')

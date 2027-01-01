@@ -207,6 +207,15 @@ static void test_dpcd_and_edid(void)
     CHECK(sheng_dp_sink_ready_for_display(2u, 1u, 0u, 1u, 0u, 0u, 0) == 1); // dp=2 TPG with sink=1 -> accept
     CHECK(sheng_dp_sink_ready_for_display(3u, 0u, 0u, 1u, 1u, 4u, 1) == 0); // dpcd=0 always rejected
 
+    // Live-display hotplug replay gate. The last seven arguments describe a ready dp=3 sink.
+    CHECK(sheng_dp_hotplug_ready_for_display(3u, 0u, 0u, 0u, 1u, 1u, 0u, 1u, 0u, 1u, 1u, 4u) == 1);
+    CHECK(sheng_dp_hotplug_ready_for_display(3u, 1u, 0u, 0u, 1u, 1u, 0u, 1u, 0u, 1u, 1u, 4u) == 0); // sleeping
+    CHECK(sheng_dp_hotplug_ready_for_display(3u, 0u, 1u, 0u, 1u, 1u, 0u, 1u, 0u, 1u, 1u, 4u) == 0); // dpu stopping
+    CHECK(sheng_dp_hotplug_ready_for_display(3u, 0u, 0u, 1u, 1u, 1u, 0u, 1u, 0u, 1u, 1u, 4u) == 0); // teardown pending
+    CHECK(sheng_dp_hotplug_ready_for_display(3u, 0u, 0u, 0u, 0u, 1u, 0u, 1u, 0u, 1u, 1u, 4u) == 0); // not trained
+    CHECK(sheng_dp_hotplug_ready_for_display(3u, 0u, 0u, 0u, 1u, 1u, 1u, 1u, 0u, 1u, 1u, 4u) == 0); // test pattern only
+    CHECK(sheng_dp_hotplug_ready_for_display(3u, 0u, 0u, 0u, 1u, 1u, 0u, 1u, 0u, 1u, 0u, 0u) == 0); // no EDID
+
     // Invalid DPCD (0 lanes or 0 rate)
     dpcd[2] = 0x80u;
     CHECK(sheng_dp_dpcd_parse(dpcd, &caps) == 0);

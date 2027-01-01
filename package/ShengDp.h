@@ -42,6 +42,7 @@ void sheng_dp_get_identity(char mfg_out[4], uint16_t *prod_out, uint8_t *w_cm_ou
 bool sheng_dp_hotplug_owner(void *ctx);
 uint64_t sheng_dp_hotplug_token(void *ctx, bool connected);
 bool sheng_dp_hotplug_current(void *ctx, bool connected, uint64_t token);
+bool sheng_dp_replay_hotplug(void *ctx);
 void sheng_dp_set_hotplug_cb(ShengDpHotplugCb cb, void *ctx);
 void sheng_dp_set_hotplug_cb_ex(ShengDpHotplugCb cb, void *ctx,
                                ShengDpHotplugRefCb retain_cb,

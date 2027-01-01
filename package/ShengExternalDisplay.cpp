@@ -267,6 +267,8 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     IOTimerEventSource *fenceTimer;
     IOTimerEventSource *latchTimer;
     IOTimerEventSource *stopRetryTimer;
+    IOTimerEventSource *hotplugRetryTimer = nullptr;
+    unsigned hotplugRetryDelayMs = 0;
     volatile uint64_t hwVblankAbs;
     volatile uint64_t hwVblankCont;
     volatile uint32_t hwVblankSeq;
@@ -1117,7 +1119,10 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             const bool wantPlug = (a0 != nullptr);
             const uint64_t tok = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(a1));
             if (!sheng_dp_hotplug_current(owner, wantPlug, tok)) return kIOReturnSuccess;
-            static_cast<ShengExternalDisplay *>(owner)->handleHotplugOnGate(wantPlug);
+            auto *display = static_cast<ShengExternalDisplay *>(owner);
+            if (!display->handleHotplugOnGate(wantPlug) && wantPlug) {
+                display->scheduleHotplugRetry();
+            }
             return kIOReturnSuccess;
         }, self,
         reinterpret_cast<void *>(static_cast<uintptr_t>(plug ? 1u : 0u)),
@@ -1130,21 +1135,50 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         applyStateRequest(&req, false);
     }
 
-    void handleHotplugOnGate(bool plug) {
+    void resetHotplugRetry() {
+        hotplugRetryDelayMs = 0;
+        if (hotplugRetryTimer) hotplugRetryTimer->cancelTimeout();
+    }
+
+    void scheduleHotplugRetry() {
+        if (!hotplugRetryTimer || connected) return;
+        if (!hotplugRetryDelayMs) {
+            hotplugRetryDelayMs = 100;
+        } else if (hotplugRetryDelayMs < 1000) {
+            hotplugRetryDelayMs *= 2;
+            if (hotplugRetryDelayMs > 1000) hotplugRetryDelayMs = 1000;
+        }
+        hotplugRetryTimer->setTimeoutMS(hotplugRetryDelayMs);
+    }
+
+    static void hotplugRetryFired(OSObject *owner, IOTimerEventSource *) {
+        auto *self = static_cast<ShengExternalDisplay *>(owner);
+        if (!self || self->connected) return;
+        if (!sheng_dp_replay_hotplug(self) && sheng_dp_is_ready()) {
+            // The link is trained but EDID/controller teardown state is not yet
+            // replay-safe. Keep probing with the same bounded backoff.
+            self->scheduleHotplugRetry();
+        }
+    }
+
+    bool handleHotplugOnGate(bool plug) {
         __atomic_fetch_add(&gExtStats[11], 1u, __ATOMIC_RELAXED);
         if (plug) {
-            if (connected) return;
+            if (connected) {
+                resetHotplugRetry();
+                return true;
+            }
             if (pendingDpuStop && !tryStopDpuAndReleaseSlots()) {
                 IOLog("sheng ext: defer plug while previous dpu stop pending\n");
-                return;
+                return false;
             }
             if (!dispClockReady()) {
                 IOLog("sheng ext: skip plug while display clocks sleeping\n");
-                return;
+                return false;
             }
             if (!publishEdidProperties()) {
                 IOLog("sheng ext: EDID properties failed\n");
-                return;
+                return false;
             }
             installBootDimensions(activeWidth, activeHeight);
             setProperty("DisplayWidth", activeWidth, 32);
@@ -1160,9 +1194,10 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             }
             if (!dpuOk) {
                 IOLog("sheng ext: DPU start failed %ux%u@%u\n", activeWidth, activeHeight, vsyncHz);
-                return;
+                return false;
             }
             connected = true;
+            resetHotplugRetry();
             __atomic_store_n(&native_external_display_active, 1u, __ATOMIC_RELEASE);
             gExtStats[0] = 1;
             gExtStats[1] = activeWidth;
@@ -1177,7 +1212,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             ensureServiceRegistered(deferredRegOptions_);
             native_legacy_hotplug_notify(this, 1);
             armFallbackVsync();
+            return true;
         } else {
+            resetHotplugRetry();
             connected = false;
             __atomic_store_n(&native_external_display_active, 0u, __ATOMIC_RELEASE);
             gExtStats[0] = 0;
@@ -1209,6 +1246,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             IOLog("sheng ext: unplug\n");
             announcePowered(false);
             native_legacy_hotplug_notify(this, 0);
+            return true;
         }
     }
 
@@ -1248,6 +1286,7 @@ public:
 
     void free() override {
         clearActiveInstance();
+        resetHotplugRetry();
         if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
         sheng_dp_clear_hotplug_cb(this);
         bool dpuStopped = !pendingDpuStop && !sheng_dp_dpu_is_active();
@@ -1294,6 +1333,7 @@ public:
             if (fenceTimer) { fenceTimer->cancelTimeout(); loop->removeEventSource(fenceTimer); OSSafeReleaseNULL(fenceTimer); }
             if (latchTimer) { latchTimer->cancelTimeout(); loop->removeEventSource(latchTimer); OSSafeReleaseNULL(latchTimer); }
             if (stopRetryTimer) { stopRetryTimer->cancelTimeout(); loop->removeEventSource(stopRetryTimer); OSSafeReleaseNULL(stopRetryTimer); }
+            if (hotplugRetryTimer) { hotplugRetryTimer->cancelTimeout(); loop->removeEventSource(hotplugRetryTimer); OSSafeReleaseNULL(hotplugRetryTimer); }
         }
         bool stopped = false;
         for (unsigned attempt = 0u; attempt < 3u; ++attempt) {
@@ -1389,11 +1429,13 @@ public:
             fenceTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::fenceTimerFired);
             latchTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::latchTimerFired);
             stopRetryTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::stopRetryFired);
+            hotplugRetryTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::hotplugRetryFired);
             if (vblankTimer) loop->addEventSource(vblankTimer);
             if (vsyncFallbackTimer) loop->addEventSource(vsyncFallbackTimer);
             if (fenceTimer) loop->addEventSource(fenceTimer);
             if (latchTimer) loop->addEventSource(latchTimer);
             if (stopRetryTimer) loop->addEventSource(stopRetryTimer);
+            if (hotplugRetryTimer) loop->addEventSource(hotplugRetryTimer);
         }
 
         if (&sheng_ext_vblank_register) {
@@ -1402,6 +1444,7 @@ public:
         sheng_dp_set_hotplug_cb_ex(&ShengExternalDisplay::dpHotplugCallback, this,
                                    &ShengExternalDisplay::dpHotplugRetain,
                                    &ShengExternalDisplay::dpHotplugRelease);
+        if (!connected && sheng_dp_is_ready()) scheduleHotplugRetry();
         IOLog("sheng ext: started pm=%u\n", logicalPM ? 1u : 0u);
         return true;
     }
