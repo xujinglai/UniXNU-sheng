@@ -152,6 +152,10 @@ jobs:
           repository: UniXNU/NativeMetal
           ref: ${{ steps.refs.outputs.nativemetal_ref }}
           path: NativeMetal
+      - name: Apply NativeMetal tier-1 patches (#176, #117, #174)
+        run: |
+          git -C NativeMetal apply --check "$GITHUB_WORKSPACE/device/package/gpu/NativeMetal-tier1.patch"
+          git -C NativeMetal apply "$GITHUB_WORKSPACE/device/package/gpu/NativeMetal-tier1.patch"
       - name: Check out firmware sources
         uses: actions/checkout@v4
         with:

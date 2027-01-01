@@ -1,0 +1,2680 @@
+diff --git a/cpp/air-to-nir/src/air_cache.cpp b/cpp/air-to-nir/src/air_cache.cpp
+index dd5eaad..dd12ac9 100644
+--- a/cpp/air-to-nir/src/air_cache.cpp
++++ b/cpp/air-to-nir/src/air_cache.cpp
+@@ -295,7 +295,15 @@ bool fsync_fd(int fd) {
+ #if defined(F_FULLFSYNC) && (!defined(__APPLE__) || (defined(TARGET_OS_OSX) && TARGET_OS_OSX))
+     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
+ #endif
+-    return ::fsync(fd) == 0;
++    if (::fsync(fd) == 0) return true;
++#if defined(__APPLE__) && defined(TARGET_OS_OSX) && TARGET_OS_OSX
++    // The WebKit GPU sandbox can allow writes and rename but deny sync.
++    // Only this disposable cache tolerates that denial. A partial entry
++    // after a crash will fail the length or digest check on load.
++    return errno == EPERM;
++#else
++    return false;
++#endif
+ }
+ 
+ bool is_metal_sandbox_cache_dir(const char *cache_dir) {
+diff --git a/cpp/air-to-nir/tests/test_cache_sync_macos.cpp b/cpp/air-to-nir/tests/test_cache_sync_macos.cpp
+new file mode 100644
+index 0000000..98d75d4
+--- /dev/null
++++ b/cpp/air-to-nir/tests/test_cache_sync_macos.cpp
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Standalone macOS regression. From cpp/air-to-nir run
++// clang++ -std=c++20 -Iinclude -Wl,-dead_strip tests/test_cache_sync_macos.cpp src/mtlb_parser.cpp -o /tmp/cache-sync
++#include <cassert>
++#include <cerrno>
++#include <cstdlib>
++#include <filesystem>
++#include <fcntl.h>
++#include <unistd.h>
++
++static int syncError;
++static int testFsync(int) { errno = syncError; return syncError ? -1 : 0; }
++static int testFcntl(int, int, ...) { errno = EPERM; return -1; }
++
++// Keep the store, digest, close and atomic rename real. Only inject sync failures.
++#define fsync testFsync
++#define fcntl testFcntl
++#include "../src/air_cache.cpp"
++#undef fcntl
++#undef fsync
++const char *nm_air_compiler_revision() { return "cache-sync-test"; }
++
++int main() {
++    namespace fs = std::filesystem;
++    char tmp[] = "/tmp/nm-sync-XXXXXX";
++    assert(mkdtemp(tmp));
++    NmAirCacheKey key{};
++    memset(key.hex, '0', 64);
++    NmAirCompiledShader shader{};
++    uint8_t code[16]{};
++    shader.ir3_bytes = code;
++    shader.ir3_byte_count = shader.reflection.binary_bytes = sizeof(code);
++    shader.reflection.chip_id = NM_AIR_CHIP_ADRENO_740;
++    const auto file = cache_entry_path(tmp, key, false);
++    for (int error : {EIO, ENOSPC, EACCES, EPERM, 0}) {
++        syncError = error;
++        const auto status = nm_air_cache_store(tmp, &key, &shader);
++        const bool publish = error == 0 || error == EPERM;
++        assert(status == (publish ? NM_AIR_CACHE_STORED : NM_AIR_CACHE_ERR_IO));
++        assert(fs::exists(file) == publish);
++        if (publish) fs::remove(file);
++        assert(fs::is_empty(fs::path(file).parent_path()));
++    }
++    fs::remove_all(tmp);
++}
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 539a785..024434e 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -1764,7 +1764,8 @@ static inline BOOL nm_v2_compute_a740_pvtmem_layout(uint32_t rawBytes,
+     // caller blocks here so no retain cycle can ever pin the kernel connection!).
+     std::vector<IOSurfaceRef> _deferredIoSurfaces;
+     // R14-3: Pure-leaf lock + device-level mirrors for linearizable `didModifyRange:` fast-path.
+-    // Strict lock DAG: {_ioSurfaceRootCond, _shadowCond, encoder, buffer} -> _didModifyFastLock -> d.pending_cpu_writes.
++    // Strict lock DAG: {_ioSurfaceRootCond, _shadowCond, encoder, buffer} -> _didModifyFastLock -> d.pending.
++    // At high water Rust releases d.pending before probing inner and never waits for inner.
+     os_unfair_lock _didModifyFastLock;
+     std::atomic<uint32_t> _liveShadowRootCount;
+     std::atomic<bool> _hasFaultedDirectRanges;
+@@ -3919,6 +3920,7 @@ struct NMV2DirectRootCpuScope {
+ };
+ 
+ static char kNMV2PresentQueueKey = 0;
++static char kNMV2DeviceCompletionQueueKey = 0;
+ 
+ static inline NSUInteger nm_v2_desc_rotation(MTLTextureDescriptor *desc) {
+     if (!desc) return 0;
+@@ -4549,6 +4551,8 @@ struct NMV2YCbCrCscPipeline {
+ };
+ #endif
+ 
++static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL isolated);
++
+ @interface NMV2DeviceState : NSObject {
+ @public
+     NMV2Lock _lock;
+@@ -5194,6 +5198,9 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0),
+         DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+     _completionQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.completion", compAttr);
++    if (_completionQueue) {
++        dispatch_queue_set_specific(_completionQueue, &kNMV2DeviceCompletionQueueKey, (__bridge void *)self, nullptr);
++    }
+     _presentQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.present", compAttr);
+     _useRealtimeExecutors = nm_v2_use_realtime_executors();
+     if (_useRealtimeExecutors) {
+@@ -7899,7 +7906,7 @@ static inline bool nm_v2_disable_ss6_indirect_consts(void) {
+     NMV2_LOCK(self) {
+         if (_internalUploadQueue) return _internalUploadQueue;
+     }
+-    id<MTLCommandQueue> created = [device newCommandQueueWithMaxCommandBufferCount:8];
++    id<MTLCommandQueue> created = nm_v2_new_upload_queue(device, NO);
+     if (!created) return nil;
+     NMV2_LOCK(self) {
+         if (!_internalUploadQueue) {
+@@ -8083,7 +8090,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+     built.ok = YES;
+     nm_air_shader_free(&compiled);
+ 
+-    NMV2ShaderBinarySlab *dupSlab = nil;
++    __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *dupSlab = nil;
+     NmV2ResourceInfo dupRes{};
+     {
+         std::lock_guard<std::mutex> g(_ycbcrCscPipeMu);
+@@ -14052,6 +14059,17 @@ struct NMV2ThreadPtrScope {
+ @class NMV2CommandQueue;
+ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb);
+ 
++// A stable position in enqueue order, even after ARC clears the weak reference.
++// Once committed, _inFlightCommitted owns the buffer through submission.
++@interface NMV2EnqueueSlot : NSObject {
++@public
++    __weak NMV2CommandBuffer *_buffer;
++    BOOL _committed;
++}
++@end
++@implementation NMV2EnqueueSlot
++@end
++
+ @interface NMV2CommandQueue : NMV2Object <MTLCommandQueue> {
+ @public
+     NMV2Lock _lock;
+@@ -14070,7 +14088,7 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
+     __weak CAMetalLayer *_pacedLayer;
+     uint64_t _paceLastHeavy, _paceLastPresent;
+     uint32_t _paceBurst, _paceRemaining;
+-    NSMutableArray<NMV2CommandBuffer *> *_enqueuedOrder; // D2-P0.3: preserves strict Metal enqueue() order
++    NSMutableArray<NMV2EnqueueSlot *> *_enqueuedOrder;   // Pending positions in strict Metal enqueue order
+     NSMutableArray<NMV2CommandBuffer *> *_readyToSubmit; // Strict FIFO ready prefix awaiting single submitter
+     NSMutableSet<NMV2CommandBuffer *> *_inFlightCommitted; // Committed CBs whose submit has not yet finished
+     NMV2CommandBuffer *_currentExecutingCB;              // Single CB currently inside _executeCommitOnSubmitQueue
+@@ -14083,6 +14101,14 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
+     uint32_t _queueCondWaiters;                          // Active _queueCond wait count (protected by _queueCond)
+     std::atomic<uint32_t> _pendingCpuBlitCount;          // Live CBs on this queue holding >= 1 kNMV2SegCpuBlit segment
+     NSUInteger _maxCommandBufferCount;
++    std::atomic<NSUInteger> _activeCommandBufferCount;   // Created but not yet completed or abandoned
++    // Private uploads only. Leaf condition, never acquire a queue or CB lock under it.
++    NSCondition *_uploadCapacity;
++    BOOL _isolatedUpload; // One-use queue with its own completion path
++    NSUInteger _runnableUploads; // Ready through GPU completion, excluding blocked enqueue followers
++#ifdef NM_V2_HOST_TEST
++    dispatch_semaphore_t _testUploadWait;
++#endif
+     NSUInteger _gpuPriority;
+     NSUInteger _bgPriority;
+     pid_t _responsiblePid;
+@@ -14122,8 +14148,52 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
+ - (void)_takeOverReadyOnSubmitQueueUpTo:(NMV2CommandBuffer *)targetCb;
+ - (void)_drainSubmitWorker;
+ - (void)_waitForPendingSubmissions;
++- (void)_releaseCommandBufferSlot:(BOOL)wasRunnable;
+ @end
+ 
++static id<MTLCommandQueue> nm_v2_new_upload_queue(id<MTLDevice> device, BOOL isolated) {
++    NMV2CommandQueue *q = (NMV2CommandQueue *)[device newCommandQueueWithMaxCommandBufferCount:isolated ? 1 : 8];
++    if (q) {
++        q->_uploadCapacity = [[NSCondition alloc] init];
++        q->_isolatedUpload = isolated;
++        if (isolated) {
++            // Resource release during retirement can itself reenter a transfer
++            // while the device completion worker is waiting for this queue.
++            dispatch_queue_set_specific(q->_callbackQueue, &kNMV2DeviceCompletionQueueKey,
++                                        (__bridge void *)nm_v2_state(device), nullptr);
++        }
++    }
++    return q;
++}
++
++static BOOL nm_v2_on_upload_worker(NMV2DeviceState *st, NMV2CommandQueue *q) {
++    return tNMV2ActiveSubmitQueue == (__bridge const void *)q || [q _isOnSubmitQueue] ||
++        dispatch_get_specific(&kNMV2DeviceCompletionQueueKey) == (__bridge void *)st ||
++        (st->_rtCompletionExecutor && st->_rtCompletionExecutor->isCurrentThread());
++}
++
++static id<MTLCommandBuffer> nm_v2_upload_command_buffer(NMV2DeviceState *st, id<MTLCommandQueue> q) {
++    // Even a free slot would put synchronous work behind the calling worker.
++    const BOOL reentrant = st && q && nm_v2_on_upload_worker(st, (NMV2CommandQueue *)q);
++    id<MTLCommandBuffer> cb = reentrant ? nil : [q commandBuffer];
++    if (q && !cb) {
++        // Uncommitted saturation and worker reentry both need independent progress.
++        cb = [nm_v2_new_upload_queue(q.device, YES) commandBuffer];
++    }
++    if (!cb) nm_v2_oslog_err("Internal texture transfer failed to allocate a command buffer");
++    return cb;
++}
++
++static inline void nm_v2_dispatch_completion(NMV2DeviceState *st, NMV2CommandQueue *q, dispatch_block_t block) {
++    // The caller may be waiting on the device completion executor. This private
++    // queue has no client handlers, so its own serial callback queue is free.
++    if (q && q->_isolatedUpload) {
++        dispatch_async(q->_callbackQueue, block);
++    } else {
++        [st _dispatchCompletion:block];
++    }
++}
++
+ @interface NMV2PendingEventOp : NSObject {
+ @public
+     NMV2Event *_event;
+@@ -14458,7 +14528,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
+     uint64_t _tailCommitWriteBloom[8];
+     BOOL _hasCpuBlitInFlight;
+     std::atomic<bool> _hasScheduledHandlerAtomic;
+-    BOOL _enqueuedInQueue;
++    NMV2EnqueueSlot *_enqueueSlot; // Non-nil only while in _enqueuedOrder, protected by _queueCond
+     BOOL _committedFlag;
+     BOOL _queuedForSubmit;
+     BOOL _waitFlagAtCommit;
+@@ -16739,8 +16809,8 @@ static inline MTLPurgeableState nm_v2_effective_purge_state(MTLPurgeableState s,
+             _backendBox->_liveShadowRootCount.load(std::memory_order_acquire) == 0u &&
+             !_backendBox->_hasFaultedDirectRanges.load(std::memory_order_acquire)) {
+             // Hold pure-leaf `_didModifyFastLock` across both the authoritative check AND
+-            // `nm_v2_resource_mark_cpu_written` (which only locks `d.pending_cpu_writes` and pushes
+-            // 1 token) so a concurrent demotion, GPU-write latch, shadow root creation, or direct
++            // publishing the CPU write (including nonblocking overflow handling)
++            // so a concurrent demotion, GPU-write latch, shadow root creation, or direct
+             // range fault can NEVER race with publishing `CpuDirty`!
+             BOOL fastMarked = NO;
+             os_unfair_lock_lock(&_backendBox->_didModifyFastLock);
+@@ -18517,7 +18587,7 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+         NMV2DeviceState *st = nm_v2_state(devObj);
+         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
+                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
+-        id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
++        id<MTLCommandBuffer> cb = nm_v2_upload_command_buffer(st, q);
+         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
+         if (!q || !cb || !blit) {
+             nm_v2_oslog_err("replaceRegion tiled upload: failed to create blit encoder (q=%d cb=%d blit=%d)",
+@@ -18826,13 +18896,20 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+         id<MTLDevice> devObj = _device;
+         if (!devObj || stageBytes == 0 || stageBytes > (256ULL * 1024ULL * 1024ULL)) return;
+         id<MTLBuffer> stage = [devObj newBufferWithLength:(NSUInteger)stageBytes options:MTLResourceStorageModeShared];
+-        if (!stage || !stage.contents) return;
++        if (!stage || !stage.contents) {
++            nm_v2_oslog_err("getBytes tiled readback: staging buffer alloc failed bytes=%llu",
++                            (unsigned long long)stageBytes);
++            return;
++        }
+         NMV2DeviceState *st = nm_v2_state(devObj);
+         id<MTLCommandQueue> q = st ? [st _internalUploadQueueForDevice:devObj]
+                                    : [devObj newCommandQueueWithMaxCommandBufferCount:1];
+-        id<MTLCommandBuffer> cb = q ? [q commandBuffer] : nil;
++        id<MTLCommandBuffer> cb = nm_v2_upload_command_buffer(st, q);
+         id<MTLBlitCommandEncoder> blit = cb ? [cb blitCommandEncoder] : nil;
+-        if (!q || !cb || !blit) return;
++        if (!blit) {
++            nm_v2_oslog_err("getBytes tiled readback: failed to create blit encoder");
++            return;
++        }
+         [blit copyFromTexture:(id<MTLTexture>)self
+                   sourceSlice:slice
+                   sourceLevel:level
+@@ -18863,6 +18940,9 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
+                     }
+                 }
+             }
++        } else {
++            nm_v2_oslog_err("getBytes tiled readback failed status=%lu err=%s",
++                            (unsigned long)cb.status, cb.error.localizedDescription.UTF8String ?: "nil");
+         }
+         return;
+     }
+@@ -21918,10 +21998,11 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
+                 }
+             }
+             if (!reachedSelf) {
+-                for (NMV2CommandBuffer *other in q->_enqueuedOrder) {
+-                    if (!other) continue;
+-                    if (other == cmdBuf) break;
+-                    [candidates addObject:other];
++                for (NMV2EnqueueSlot *slot in q->_enqueuedOrder) {
++                    if (slot == cmdBuf->_enqueueSlot) break;
++                    // Keep every successful weak load alive past the queue unlock.
++                    NMV2CommandBuffer *other = slot->_buffer;
++                    if (other) [candidates addObject:other];
+                 }
+             }
+         }
+@@ -21951,7 +22032,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
+                 for (NMV2CommandBuffer *w in writers) {
+                     const BOOL stillPending = (q->_currentExecutingCB == w) ||
+                                               [q->_readyToSubmit containsObject:w] ||
+-                                              [q->_enqueuedOrder containsObject:w];
++                                              w->_enqueueSlot != nil;
+                     if (stillPending) {
+                         allDone = NO;
+                         if (!w->_committedFlag || !w->_queuedForSubmit) {
+@@ -27202,6 +27283,45 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+ }
+ - (pid_t)responsibleProcess { return _responsiblePid; }
+ - (void)setResponsibleProcess:(pid_t)pid { _responsiblePid = pid; }
++// Caller holds _queueCond for all changes to enqueue order and the ready FIFO.
++- (void)_reserveEnqueueSlotLocked:(NMV2CommandBuffer *)cb {
++    cb->_enqueueSlot = [[NMV2EnqueueSlot alloc] init];
++    cb->_enqueueSlot->_buffer = cb;
++    [_enqueuedOrder addObject:cb->_enqueueSlot];
++}
++- (void)_appendReadyBufferLocked:(NMV2CommandBuffer *)cb {
++    cb->_queuedForSubmit = YES;
++    if (_uploadCapacity) {
++        [_uploadCapacity lock];
++        ++_runnableUploads;
++        [_uploadCapacity unlock];
++    }
++    cb->_submitSeq = ++_issuedSubmitSeq;
++    [_readyToSubmit addObject:cb];
++    _pendingSubmitCount += 1u;
++    if (cb->_waitFlagAtCommit) _pendingEventWaitSubmitCount += 1u;
++}
++- (void)_promoteCommittedPrefixLocked {
++    while (_enqueuedOrder.count > 0) {
++        NMV2EnqueueSlot *slot = _enqueuedOrder[0];
++        // Loading an uncommitted buffer here could drop its last reference under _queueCond.
++        if (!slot->_committed) break;
++        NMV2CommandBuffer *head = slot->_buffer;
++        head->_enqueueSlot = nil;
++        [_enqueuedOrder removeObjectAtIndex:0];
++        [self _appendReadyBufferLocked:head];
++    }
++}
++- (void)_abandonEnqueueSlot:(NMV2EnqueueSlot *)slot {
++    [_queueCond lock];
++    [_enqueuedOrder removeObjectIdenticalTo:slot];
++    [self _promoteCommittedPrefixLocked];
++    if (!_submitExecuting && !_submitWorkerDispatched && _readyToSubmit.count > 0) {
++        [self _scheduleSubmitDrainLocked];
++    }
++    if (_queueCondWaiters > 0u) [_queueCond broadcast];
++    [_queueCond unlock];
++}
+ - (void)_commitBuffer:(NMV2CommandBuffer *)cb preferInline:(BOOL)preferInline {
+     if (!cb) return;
+     [cb _emitPendingGpuRotPresents];
+@@ -27256,10 +27376,6 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+     }
+ 
+     [_queueCond lock];
+-    if (!cb->_enqueuedInQueue) {
+-        cb->_enqueuedInQueue = YES;
+-        [_enqueuedOrder addObject:cb];
+-    }
+     BOOL newlyCommitted = NO;
+     if (!cb->_committedFlag) {
+         NMV2_LOCK(cb) {
+@@ -27313,24 +27429,13 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+         cb->_committedFlag = YES;
+         newlyCommitted = YES;
+         [_inFlightCommitted addObject:cb];
+-    }
+-
+-    // Move continuous committed prefix from `_enqueuedOrder` into `_readyToSubmit`
+-    // in strict Metal enqueue order while holding `_queueCond`.
+-    BOOL movedAnyToReady = NO;
+-    while (_enqueuedOrder.count > 0) {
+-        NMV2CommandBuffer *head = _enqueuedOrder[0];
+-        if (!head->_committedFlag) break;
+-        [_enqueuedOrder removeObjectAtIndex:0];
+-        if (!head->_queuedForSubmit) {
+-            head->_queuedForSubmit = YES;
+-            head->_submitSeq = ++_issuedSubmitSeq;
+-            [_readyToSubmit addObject:head];
+-            _pendingSubmitCount += 1u;
+-            if (head->_waitFlagAtCommit) {
+-                _pendingEventWaitSubmitCount += 1u;
+-            }
+-            movedAnyToReady = YES;
++        if (_enqueuedOrder.count == 0) {
++            // Implicit enqueue with no blocked predecessors needs no slot.
++            [self _appendReadyBufferLocked:cb];
++        } else {
++            if (!cb->_enqueueSlot) [self _reserveEnqueueSlotLocked:cb];
++            cb->_enqueueSlot->_committed = YES;
++            [self _promoteCommittedPrefixLocked];
+         }
+     }
+ 
+@@ -27370,7 +27475,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+     if (!runInline && !_submitExecuting && !_submitWorkerDispatched && _readyToSubmit.count > 0) {
+         [self _scheduleSubmitDrainLocked];
+     }
+-    if (movedAnyToReady) {
++    if (newlyCommitted && cb->_queuedForSubmit) {
+         // Wake any waiter on `_queueCond` (e.g. `finish` or `commitQueue` waiting for a blocked CB).
+         if (_queueCondWaiters > 0u) [_queueCond broadcast];
+     }
+@@ -27595,14 +27700,47 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
+ }
+ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
+ 
++- (void)_releaseCommandBufferSlot:(BOOL)wasRunnable {
++    if (_uploadCapacity) {
++        [_uploadCapacity lock];
++        if (wasRunnable) --_runnableUploads;
++        _activeCommandBufferCount.fetch_sub(1, std::memory_order_relaxed);
++        [_uploadCapacity broadcast];
++        [_uploadCapacity unlock];
++    } else {
++        _activeCommandBufferCount.fetch_sub(1, std::memory_order_relaxed);
++    }
++}
++
+ - (id<MTLCommandBuffer>)commandBuffer {
+     NMV2DeviceState *st = nm_v2_state(_device);
+     if (!st || !st->_dev) return nil;
+-    if (__builtin_expect(_rtSubmitExecutor != nullptr, 0)) {
++    if (_uploadCapacity) {
++        // _inFlightCommitted ends at submission. Count runnable buffers through
++        // completion so asynchronous GPU work also provides backpressure.
++        [_uploadCapacity lock];
++        while (_activeCommandBufferCount.load(std::memory_order_relaxed) >= _maxCommandBufferCount) {
++            if (_runnableUploads == 0 || nm_v2_on_upload_worker(st, self)) {
++                [_uploadCapacity unlock];
++                return nil;
++            }
++#ifdef NM_V2_HOST_TEST
++            if (_testUploadWait) dispatch_semaphore_signal(_testUploadWait);
++#endif
++            [_uploadCapacity wait];
++        }
++        _activeCommandBufferCount.fetch_add(1, std::memory_order_relaxed);
++        [_uploadCapacity unlock];
++    } else {
++        // A client may be the only thread able to commit or release a buffer.
++        NSUInteger active = _activeCommandBufferCount.load(std::memory_order_relaxed);
++        do {
++            if (_maxCommandBufferCount > 0 && active >= _maxCommandBufferCount) return nil;
++        } while (!_activeCommandBufferCount.compare_exchange_weak(active, active + 1, std::memory_order_relaxed));
++    }
++    if (__builtin_expect(_rtSubmitExecutor != nullptr && !_uploadCapacity, 0)) {
+         const uintptr_t selfPtr = (uintptr_t)(__bridge const void *)self;
+-        const uintptr_t uploadPtr = (uintptr_t)(__bridge const void *)st->_internalUploadQueue;
+-        if (__builtin_expect(selfPtr != uploadPtr &&
+-                             st->_lastRtRenderQueuePtr.load(std::memory_order_relaxed) != selfPtr, 0)) {
++        if (__builtin_expect(st->_lastRtRenderQueuePtr.load(std::memory_order_relaxed) != selfPtr, 0)) {
+             NMV2_LOCK_RAW(st->_lastRtQueueLock) {
+                 st->_lastRtRenderQueue = self;
+                 st->_lastRtRenderQueuePtr.store(selfPtr, std::memory_order_release);
+@@ -27610,6 +27748,10 @@ static std::atomic<uint64_t> gNmV2NextCbSeqId{1ULL};
+         }
+     }
+     NMV2CommandBuffer *cb = [[NMV2CommandBuffer alloc] init];
++    if (!cb) {
++        [self _releaseCommandBufferSlot:NO];
++        return nil;
++    }
+     cb->_device = _device;
+     cb->_deviceState = st;
+     cb->_backendBox = st->_backendBox;
+@@ -27982,10 +28124,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
+                 _status = MTLCommandBufferStatusEnqueued;
+             }
+         }
+-        if (!_enqueuedInQueue) {
+-            _enqueuedInQueue = YES;
+-            [q->_enqueuedOrder addObject:self];
+-        }
++        if (!_committedFlag && !_enqueueSlot) [q _reserveEnqueueSlotLocked:self];
+         [q->_queueCond unlock];
+     } else {
+         NMV2_LOCK(self) {
+@@ -29525,6 +29664,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     NMV2_LOCK(self) {
+         if (_completing || _finished) return;
+         _completing = YES;
++        // Return capacity exactly once, before publishing completion or invoking handlers.
++        [_queue _releaseCommandBufferSlot:_queuedForSubmit];
+         _gpuEndTime = nowSec;
+         if (!_linearAnchorRefs.empty()) {
+             NMV2LinearUseLease *ll = [[NMV2LinearUseLease alloc] init];
+@@ -30092,7 +30233,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                             NSArray<NMV2PendingEventOp *> *asyncSigs = [seg->_signals copy];
+                             const uint64_t waitSegFence = segFence;
+                             NMV2BackendBox *sigBox = st->_backendBox;
+-                            [st _dispatchCompletion:^{
++                            nm_v2_dispatch_completion(st, _queue, ^{
+                                 NmV2Device *sigDev = sigBox ? sigBox->_dev : nullptr;
+                                 if (sigDev && nm_v2_wait_fence(sigDev, waitSegFence, nm_v2_fence_wait_timeout_ns()) == NM_V2_OK) {
+                                     for (NMV2PendingEventOp *sig in asyncSigs) {
+@@ -30101,7 +30242,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                                         }
+                                     }
+                                 }
+-                            }];
++                            });
+                         } else {
+                             for (NMV2PendingEventOp *sig in seg->_signals) {
+                                 if (sig->_event) {
+@@ -30621,7 +30762,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                       committedDirectWriteId:committedDirectWriteId];
+         }
+         if (st && st->_completionQueue) {
+-            [st _dispatchCompletion:^{
++            nm_v2_dispatch_completion(st, _queue, ^{
+                 [self _completeWithWaitCode:finalRc
+                                fenceRetired:allRetired
+                                 deviceState:st
+@@ -30638,7 +30779,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                                 tailCommitOk:tailCommitOk
+                            tailDirectLeaseId:0ULL];
+                 }
+-            }];
++            });
+         } else {
+             [self _completeWithWaitCode:finalRc
+                            fenceRetired:allRetired
+@@ -30690,7 +30831,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                 }
+             }
+             const BOOL armedDirectWait = canDirectWait;
+-            [st _dispatchCompletion:^{
++            nm_v2_dispatch_completion(st, _queue, ^{
+                 if (armedDirectWait) {
+                     uint8_t expected = 1u;
+                     if (!self->_directWaitState.compare_exchange_strong(expected, 2u, std::memory_order_acq_rel)) {
+@@ -30716,7 +30857,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                                 tailCommitOk:tailCommitOk
+                            tailDirectLeaseId:0ULL];
+                 }
+-            }];
++            });
+         } else {
+             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+             const BOOL tailRetired = (wrc == NM_V2_OK);
+@@ -30739,7 +30880,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             }
+         }
+     } else if (hasAnyPresent && st && st->_completionQueue) {
+-        [st _dispatchCompletion:^{
++        nm_v2_dispatch_completion(st, _queue, ^{
+             [self _completeWithWaitCode:commitRc
+                            fenceRetired:allSubmittedFencesRetired
+                             deviceState:st
+@@ -30756,7 +30897,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                             tailCommitOk:tailCommitOk
+                        tailDirectLeaseId:0ULL];
+             }
+-        }];
++        });
+     } else {
+         [self _completeWithWaitCode:commitRc
+                        fenceRetired:allSubmittedFencesRetired
+@@ -31469,7 +31610,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             (wsAsyncOk ||
+              (!isWs && ((isGlQueue && sGlAsyncCommit) ||
+                         (!isGlQueue && (_diagDispatchCount + _diagDrawCount) >= inlineLimit))));
+-        const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync;
++        // Tiled transfers wait synchronously. Keep submission off the calling
++        // worker even when the inline threshold includes small blits.
++        const BOOL preferInline = inlineCommitEnabled && !shouldOffloadAsync && !_queue->_uploadCapacity;
+         if (isWs && __builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+             if (preferInline) gNmCpuProf.wsCommitInline.fetch_add(1u, std::memory_order_relaxed);
+             else gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+@@ -31628,7 +31771,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         // Check again if another thread finished submitting `self` (or `self` is still behind
+         // an uncommitted predecessor in `_enqueuedOrder`, waiting for another thread to commit).
+         const BOOL stillTracked = (q->_currentExecutingCB == self) ||
+-                                  [q->_enqueuedOrder containsObject:self] ||
++                                  _enqueueSlot != nil ||
+                                   [q->_inFlightCommitted containsObject:self];
+         if (!stillTracked) {
+             [q->_queueCond unlock];
+@@ -32499,9 +32642,7 @@ static BOOL nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+                 hasQueuePred = YES;
+             }
+             if (!hasQueuePred) {
+-                for (NMV2CommandBuffer *qcb in callerQ->_enqueuedOrder) {
+-                    if (qcb && qcb != callerCb) { hasQueuePred = YES; break; }
+-                }
++                hasQueuePred = callerQ->_enqueuedOrder.count > (callerCb->_enqueueSlot ? 1u : 0u);
+             }
+             if (!hasQueuePred) {
+                 for (NMV2CommandBuffer *qcb in callerQ->_readyToSubmit) {
+@@ -34271,6 +34412,11 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
+     return enc;
+ }
+ - (void)dealloc {
++    if (_queue && !_completing) {
++        // Also covers a failed batch allocation after admission.
++        [_queue _releaseCommandBufferSlot:_queuedForSubmit];
++        if (_enqueueSlot) [_queue _abandonEnqueueSlot:_enqueueSlot];
++    }
+     [self _releaseEncodedLinearTexUses];
+     if (_committedShadowWriteRoots.count > 0 || _committedDirectWriteId != 0ULL) {
+         NMV2DeviceState *st = nm_v2_state(_device);
+@@ -43959,6 +44105,10 @@ static id<MTLComputePipelineState> nm_v2_get_ycbcr_to_rgb_pso(id<MTLDevice> devO
+     }
+ }
+ 
++static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex, NMV2CommandBuffer *callerCb,
++                                         id<MTLComputePipelineState> pso, uint32_t matKey,
++                                         const NMV2YcbcrCscParams &params);
++
+ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer *callerCb) {
+     if (!tex || !tex->_ycbcrSourceTex || !tex->_ycbcrRgbEntry || !tex->_iosurface) return;
+     NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
+@@ -43989,8 +44139,19 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
+ 
+     id<MTLComputePipelineState> pso = nm_v2_get_ycbcr_to_rgb_pso(devObj, st);
+     if (!pso) return;
+-    id<MTLCommandQueue> q = [st _internalUploadQueueForDevice:devObj];
+-    if (!q) return;
++    nm_v2_submit_ycbcr_conversion(st, tex, callerCb, pso, matKey, params);
++}
++
++static void nm_v2_submit_ycbcr_conversion(NMV2DeviceState *st, NMV2Texture *tex, NMV2CommandBuffer *callerCb,
++                                         id<MTLComputePipelineState> pso, uint32_t matKey,
++                                         const NMV2YcbcrCscParams &params) {
++    NMV2YcbcrRgbEntry *entry = (NMV2YcbcrRgbEntry *)tex->_ycbcrRgbEntry;
++    const uint64_t cbSeq = callerCb ? callerCb->_cbSeqId : 0ULL;
++    id<MTLCommandQueue> q = [st _internalUploadQueueForDevice:tex->_device];
++    if (!q) {
++        nm_v2_oslog_err("YCbCr conversion failed to allocate the upload queue");
++        return;
++    }
+ 
+     // Drain any prior WindowServer RT-executor submits so strict FIFO ring ordering is preserved
+     // (Frame N-1 reads old rgbTex -> convert CB writes new rgbTex -> Frame N reads new rgbTex).
+@@ -44004,8 +44165,11 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
+         [callerQueue _waitForPendingSubmissions];
+     }
+ 
++    // Admission may wait for an earlier upload. Revalidate the cache after that wait.
++    NMV2CommandBuffer *cb = (NMV2CommandBuffer *)nm_v2_upload_command_buffer(st, q);
++    if (!cb) return;
+     NMV2_LOCK_RAW(st->_ycbcrLock) {
+-        const uint32_t seedNow = IOSurfaceGetSeed(tex->_iosurface);
++        const uint32_t seedNow = tex->_iosurface ? IOSurfaceGetSeed(tex->_iosurface) : 0u;
+         const uint64_t hashNow = nm_v2_ycbcr_sample_hash(tex);
+         const bool forcedNow = entry->_forceRefresh.load(std::memory_order_acquire);
+         if (entry->_hasConverted.load(std::memory_order_acquire) &&
+@@ -44017,10 +44181,11 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
+             if (cbSeq != 0ULL) entry->_lastRefreshCbSeq.store(cbSeq, std::memory_order_relaxed);
+             return;
+         }
+-        NMV2CommandBuffer *cb = (NMV2CommandBuffer *)[q commandBuffer];
+-        if (!cb) return;
+         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+-        if (!enc) return;
++        if (!enc) {
++            nm_v2_oslog_err("YCbCr conversion failed to create a compute encoder");
++            return;
++        }
+         [enc setComputePipelineState:pso];
+         [enc setTexture:tex->_ycbcrSourceTex atIndex:0];
+         [enc setTexture:entry->_rgbTex atIndex:1];
+@@ -44032,9 +44197,16 @@ static void nm_v2_refresh_ycbcr_rgb_texture(NMV2Texture *tex, NMV2CommandBuffer
+         [enc dispatchThreadgroups:MTLSizeMake(gridW, gridH, 1u)
+             threadsPerThreadgroup:MTLSizeMake(tgW, tgH, 1u)];
+         [enc endEncoding];
+-        // Submit synchronously to the kernel FIFO ring on the calling thread (ZERO GPU wait!)
+-        // so the compute convert is guaranteed ahead of the caller's render pass in hardware order.
+-        [(NMV2CommandQueue *)q _commitBuffer:cb preferInline:YES];
++        // Isolated queues submit on their own worker. Wait for submission only,
++        // so conversion enters the kernel FIFO before the caller's render pass.
++        const BOOL isolated = cb->_queue->_isolatedUpload;
++        [cb->_queue _commitBuffer:cb preferInline:!isolated];
++        if (isolated) [cb waitUntilScheduled];
++        NSError *error = cb.error;
++        if (error) {
++            nm_v2_oslog_err("YCbCr conversion failed: %s", error.localizedDescription.UTF8String);
++            return;
++        }
+         entry->_lastSeed.store(seedNow, std::memory_order_relaxed);
+         entry->_lastSampleHash.store(hashNow, std::memory_order_relaxed);
+         entry->_lastMatrixKey.store(matKey, std::memory_order_relaxed);
+@@ -53898,6 +54070,43 @@ static Class nm_v2_metal_device_class(void) {
+ @end
+ 
+ #ifdef NM_V2_HOST_TEST
++extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dispatch_block_t work) {
++    NMV2DeviceState *st = nm_v2_state(device);
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    [st _dispatchCompletion:^{
++        // A pending present makes direct fence waiting unavailable even when enabled.
++        st->_pendingDeferredPresents.fetch_add(1u, std::memory_order_acq_rel);
++        work();
++        st->_pendingDeferredPresents.fetch_sub(1u, std::memory_order_acq_rel);
++        dispatch_semaphore_signal(done);
++    }];
++    return dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
++}
++
++extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
++                                                 id<MTLTexture> src, id<MTLTexture> dst) {
++    NMV2YcbcrRgbEntry *entry = [NMV2YcbcrRgbEntry new];
++    entry->_width = (uint32_t)dst.width;
++    entry->_height = (uint32_t)dst.height;
++    entry->_rgbTex = (NMV2Texture *)dst;
++    NMV2Texture *wrapper = [NMV2Texture new];
++    wrapper->_device = device;
++    wrapper->_ycbcrSourceTex = (NMV2Texture *)src;
++    wrapper->_ycbcrRgbEntry = entry;
++    nm_v2_submit_ycbcr_conversion(nm_v2_state(device), wrapper, nil, pso, 0u, {});
++    return entry->_hasConverted.load(std::memory_order_acquire);
++}
++
++extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,
++                                                          dispatch_semaphore_t waiting) {
++    NMV2CommandQueue *q = (NMV2CommandQueue *)[nm_v2_state(device) _internalUploadQueueForDevice:device];
++    if (!q) return nil;
++    [q->_uploadCapacity lock];
++    q->_testUploadWait = waiting;
++    [q->_uploadCapacity unlock];
++    return q;
++}
++
+ // Shared texture handles resolve their device from the registry ID stored on the IOSurface among the devices
+ // Metal enumerates. The host test device is not one of them; a test points it at the registry ID of one that is.
+ extern "C" void nm_v2_host_test_set_registry_id(id<MTLDevice> device, uint64_t registryID) {
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 5ac23d2..00a4077 100644
+--- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
++++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+@@ -114,6 +114,13 @@ extern "C" BOOL nm_v2_test_backing_gen_rejects_stale_slot_and_desc(id devObj, id
+ #endif
+ 
+ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
++extern "C" BOOL nm_v2_host_test_on_completion_executor(id<MTLDevice> device, dispatch_block_t work);
++extern "C" BOOL nm_v2_host_test_ycbcr_conversion(id<MTLDevice> device, id<MTLComputePipelineState> pso,
++                                                 id<MTLTexture> src, id<MTLTexture> dst);
++extern "C" id<MTLCommandQueue> nm_v2_host_test_upload_queue(id<MTLDevice> device,
++                                                          dispatch_semaphore_t waiting);
++extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
++    NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
+ extern "C" NSString *nm_v2_host_test_msl_compile_args(MTLCompileOptions *options, NSString *__autoreleasing *outCacheKeyArgs);
+ extern "C" void nm_v2_host_test_force_purge_volatile(id<MTLDevice> device);
+ extern "C" BOOL nm_v2_host_test_is_raw_llvm_bitcode(const uint8_t *bytes, size_t len);
+@@ -536,6 +543,204 @@ static void test_device_buffer_and_empty_command_buffer(id<MTLDevice> dev) {
+     printf("PASS: host device, shared buffer and empty command buffer\n");
+ }
+ 
++static void test_command_queue_enqueue_lifetime_and_limit(id<MTLDevice> dev) {
++    // A worker must honor the same public limit without waiting for its own uncommitted buffer.
++    assert(nm_v2_host_test_on_completion_executor(dev, ^{
++        id<MTLCommandQueue> limited = [dev newCommandQueueWithMaxCommandBufferCount:1];
++        id<MTLCommandBuffer> held = [limited commandBuffer];
++        assert(held != nil);
++        assert([limited commandBuffer] == nil);
++        assert([limited commandBufferWithUnretainedReferences] == nil);
++        assert([limited commandBufferWithDescriptor:[MTLCommandBufferDescriptor new]] == nil);
++        assert(held.status == MTLCommandBufferStatusNotEnqueued);
++    }));
++
++    __weak id<MTLCommandQueue> weakQueue;
++    __weak id<MTLCommandBuffer> weakBuffer;
++    @autoreleasepool {
++        id<MTLCommandQueue> q = [dev newCommandQueue];
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        assert(cb != nil);
++        weakQueue = q;
++        weakBuffer = cb;
++        [cb enqueue];
++    }
++    assert(weakBuffer == nil && weakQueue == nil);
++
++    // Drop the committed follower first. Only releasing the head can start submission.
++    id<MTLCommandQueue> q = [dev newCommandQueueWithMaxCommandBufferCount:2];
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    @autoreleasepool {
++        id<MTLCommandBuffer> head = [q commandBuffer];
++        weakBuffer = head;
++        [head enqueue];
++        @autoreleasepool {
++            id<MTLCommandBuffer> unused = [q commandBufferWithDescriptor:[MTLCommandBufferDescriptor new]];
++            assert([q commandBuffer] == nil);
++            assert(unused != nil && unused.status == MTLCommandBufferStatusNotEnqueued);
++        }
++        @autoreleasepool {
++            id<MTLCommandBuffer> follower = [q commandBuffer];
++            assert(follower != nil);
++            [follower enqueue];
++            [follower addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++                assert(cb.status == MTLCommandBufferStatusCompleted);
++                dispatch_semaphore_signal(done);
++            }];
++            [follower commit];
++            assert(follower.status == MTLCommandBufferStatusCommitted);
++        }
++        assert([q commandBuffer] == nil);
++        assert(head.status == MTLCommandBufferStatusEnqueued);
++    }
++    assert(weakBuffer == nil);
++    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
++
++    // Both slots are available again. Reverse commit order must preserve enqueue order.
++    id<MTLCommandBuffer> first = [q commandBuffer];
++    id<MTLCommandBuffer> second = [q commandBuffer];
++    assert(first != nil && second != nil && [q commandBufferWithUnretainedReferences] == nil);
++    [first enqueue];
++    [second enqueue];
++    __block int completed = 0;
++    [first addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++        assert(cb.status == MTLCommandBufferStatusCompleted && completed == 0);
++        ++completed;
++    }];
++    [second addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++        assert(cb.status == MTLCommandBufferStatusCompleted && completed == 1);
++        dispatch_semaphore_signal(done);
++    }];
++    [second commit];
++    assert(second.status == MTLCommandBufferStatusCommitted);
++    [first commit];
++    assert(dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0);
++    assert([q commandBuffer] != nil);
++    assert(first.status == MTLCommandBufferStatusCompleted && second.status == MTLCommandBufferStatusCompleted);
++    printf("PASS: command queue abandonment, command buffer limit and enqueue order\n");
++}
++
++// Exercise conversion submission without requiring an IOSurface or an AIR compiler.
++static void submit_test_ycbcr_conversion(id<MTLDevice> dev) {
++    id<MTLFunction> fn = make_synthetic_ir3_function(dev, @"test_ycbcr", MTLFunctionTypeKernel);
++    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:nil];
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
++                                                                                 width:32 height:32 mipmapped:NO];
++    td.storageMode = MTLStorageModeShared;
++    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++    id<MTLTexture> src = [dev newTextureWithDescriptor:td];
++    id<MTLTexture> dst = [dev newTextureWithDescriptor:td];
++    assert(pso && src && dst);
++    assert(nm_v2_host_test_ycbcr_conversion(dev, pso, src, dst));
++}
++
++static void test_command_queue_upload_saturation(id<MTLDevice> dev) {
++    dispatch_semaphore_t waiting = dispatch_semaphore_create(0);
++    dispatch_semaphore_t done = dispatch_semaphore_create(0);
++    id<MTLCommandQueue> q = nm_v2_host_test_upload_queue(dev, waiting);
++    assert(q != nil);
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
++                                                                                 width:32 height:32 mipmapped:NO];
++    td.storageMode = MTLStorageModeShared;
++    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
++    assert(tex && nm_v2_host_test_texture_layout(tex) != NM_LAYOUT_LINEAR);
++    NmV2Device *ffi = nm_v2_test_device_ffi(dev);
++    const MTLRegion region = MTLRegionMake2D(0, 0, 32, 32);
++    dispatch_queue_t worker = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
++    auto deadline = [] { return dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC); };
++    // The mock transport records commands without executing the GPU copy.
++    auto submitted = [ffi](uint32_t opcode) {
++        std::vector<uint8_t> bytes(262144);
++        size_t len = 0;
++        uint64_t gen = 0;
++        assert(nm_v2_host_test_copy_last_frozen_batch(ffi, bytes.data(), bytes.size(), &len, &gen) == NM_V2_OK);
++        assert(len >= sizeof(NmCommandBatchHeader));
++        const auto *hdr = reinterpret_cast<const NmCommandBatchHeader *>(bytes.data());
++        assert(hdr->commands_offset + hdr->command_count * sizeof(NmCommandRecord) <= len);
++        const auto *cmds = reinterpret_cast<const NmCommandRecord *>(bytes.data() + hdr->commands_offset);
++        for (uint32_t i = 0; i < hdr->command_count; ++i) {
++            if (cmds[i].opcode == opcode) return true;
++        }
++        return false;
++    };
++
++    // Bound the test even if a single producer blocks on its own uncommitted buffers.
++    dispatch_async(worker, ^{
++        @autoreleasepool {
++            NSMutableArray<id<MTLCommandBuffer>> *held = [NSMutableArray array];
++            for (int i = 0; i < 8; ++i) {
++                id<MTLCommandBuffer> cb = [q commandBuffer];
++                assert(cb != nil);
++                [held addObject:cb];
++            }
++            assert([q commandBuffer] == nil);
++            float pixels[32 * 32] = {};
++            [tex replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:128];
++            assert([q commandBuffer] == nil);
++            assert(held.count == 8 && submitted(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE));
++        }
++        dispatch_semaphore_signal(done);
++    });
++    assert(dispatch_semaphore_wait(done, deadline()) == 0);
++    assert(dispatch_semaphore_wait(waiting, DISPATCH_TIME_NOW) != 0);
++
++    // Stall the FIFO at an event until a real tiled readback is waiting for capacity.
++    id<MTLSharedEvent> gate = [dev newSharedEvent];
++    assert(gate != nil);
++    NSMutableArray<id<MTLCommandBuffer>> *committed = [NSMutableArray array];
++    for (int i = 0; i < 8; ++i) {
++        id<MTLCommandBuffer> cb = [q commandBuffer];
++        assert(cb != nil);
++        if (i == 0) [cb encodeWaitForEvent:gate value:1];
++        [cb commit];
++        [committed addObject:cb];
++    }
++    dispatch_async(worker, ^{
++        @autoreleasepool {
++            float pixels[32 * 32] = {};
++            [tex getBytes:pixels bytesPerRow:128 fromRegion:region mipmapLevel:0];
++        }
++        dispatch_semaphore_signal(done);
++    });
++    assert(dispatch_semaphore_wait(waiting, deadline()) == 0);
++    assert(dispatch_semaphore_wait(done, DISPATCH_TIME_NOW) != 0);
++    gate.signaledValue = 1;
++    assert(dispatch_semaphore_wait(done, deadline()) == 0);
++    for (id<MTLCommandBuffer> cb in committed) {
++        [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted && cb.error == nil);
++    }
++    assert(submitted(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER));
++    assert(nm_v2_host_test_upload_queue(dev, nil) == q);
++    printf("PASS: tiled uploads survive uncommitted saturation and readbacks wait for completion\n");
++
++    // The device completion executor itself is occupied until both synchronous calls return.
++    // Alternate opcodes so a skipped operation cannot match the previous frozen batch.
++    for (bool saturated : {true, false}) {
++        @autoreleasepool {
++            NSMutableArray *held = [NSMutableArray array];
++            if (saturated) {
++                for (int i = 0; i < 8; ++i) [held addObject:[q commandBuffer]];
++                assert([q commandBuffer] == nil);
++            }
++            assert(nm_v2_host_test_on_completion_executor(dev, ^{
++                float pixels[32 * 32] = {};
++                [tex replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:128];
++                assert(submitted(NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE));
++                [tex getBytes:pixels bytesPerRow:128 fromRegion:region mipmapLevel:0];
++                assert(submitted(NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER));
++                if (saturated) {
++                    submit_test_ycbcr_conversion(dev);
++                    assert(submitted(NM_CMD_DISPATCH_COMPUTE));
++                }
++            }));
++            assert(held.count == (saturated ? 8u : 0u));
++        }
++    }
++    printf("PASS: reentrant tiled uploads, readbacks and YCbCr conversion without direct wait\n");
++}
++
+ // `_MTLDevice`'s own getters read the embedded limits struct that nm_v2_fill_base_limits() fills
+ // (IconRendering / iconservicesagent call them directly); they must agree with NMV2DeviceMethods.
+ static void test_base_limits_table(id<MTLDevice> dev) {
+@@ -870,6 +1075,7 @@ static void test_shared_texture_handle_roundtrip(id<MTLDevice> dev) {
+                                                                                    width:96
+                                                                                   height:40
+                                                                                mipmapped:NO];
++#if __has_feature(objc_exceptions)
+     sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+     sd.storageMode = MTLStorageModePrivate;
+     id<MTLTexture> tex = nil;
+@@ -879,6 +1085,11 @@ static void test_shared_texture_handle_roundtrip(id<MTLDevice> dev) {
+         fprintf(stderr, "newSharedTextureWithDescriptor: raised %s\n", e.reason.UTF8String);
+         std::abort();
+     }
++#else
++    sd.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++    sd.storageMode = MTLStorageModePrivate;
++    id<MTLTexture> tex = [dev newSharedTextureWithDescriptor:sd];
++#endif
+     assert(tex != nil && [(id)tex isKindOfClass:objc_getClass("NMV2Texture")]);
+     assert(tex.isShareable && tex.width == 96 && tex.height == 40 && tex.pixelFormat == MTLPixelFormatBGRA8Unorm);
+     assert(tex.iosurface != nullptr && IOSurfaceGetBytesPerRow(tex.iosurface) >= 96u * 4u);
+@@ -8633,6 +8844,8 @@ int main() {
+         id<MTLDevice> dev = nm_v2_create_host_test_device();
+         assert(dev != nil);
+         NMV2_RUN_TEST(test_device_buffer_and_empty_command_buffer, dev);
++        NMV2_RUN_TEST(test_command_queue_enqueue_lifetime_and_limit, dev);
++        NMV2_RUN_TEST(test_command_queue_upload_saturation, dev);
+         NMV2_RUN_TEST(test_base_limits_table, dev);
+         NMV2_RUN_TEST(test_framebuffer_read_capability_reported, dev);
+         NMV2_RUN_TEST(test_dynamic_attribute_stride_advertised, dev);
+diff --git a/rust/metal-plan/examples/bench_hazard_reads.rs b/rust/metal-plan/examples/bench_hazard_reads.rs
+new file mode 100644
+index 0000000..4e37767
+--- /dev/null
++++ b/rust/metal-plan/examples/bench_hazard_reads.rs
+@@ -0,0 +1,95 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++//! CPU microbenchmark only. Run the identical example before and after planner changes.
++use metal_plan::{ACCESS_READ, ACCESS_WRITE, HazardTracker, MemoryLimits, ResourceRegistry};
++use native_metal_schema::{
++    ADRENO740_VA_START, CoherencyMode, ImageLayout, NmGpuAddress, NmResourceDescriptor,
++    NmResourceToken, PixelFormat, ResourceKind, stage_mask,
++};
++use std::{hint::black_box, time::Instant};
++
++fn main() {
++    let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
++    let tokens: Vec<_> = (1..=64)
++        .map(|id| {
++            let desc = NmResourceDescriptor {
++                token: NmResourceToken {
++                    id,
++                    generation: 1,
++                    kind: ResourceKind::Buffer as u16,
++                    flags: 0,
++                },
++                gpu_addr: NmGpuAddress {
++                    va: ADRENO740_VA_START + id * 4096,
++                    address_space_generation: 1,
++                    size_bytes: 4096,
++                    align_bytes: 4096,
++                    flags: 0,
++                },
++                visibility: ResourceRegistry::default_visibility_for(
++                    CoherencyMode::OwnedCoherent,
++                    false,
++                ),
++                layout: ImageLayout::Linear as u16,
++                pixel_format: PixelFormat::None as u16,
++                width: 4096,
++                height: 1,
++                stride_bytes: 4096,
++            };
++            reg.register_resource(desc, None, None).unwrap()
++        })
++        .collect();
++
++    for (label, reads, writers) in [
++        ("read-only", 16, 0),
++        ("desktop", 16, 4),
++        ("mixed", 4, 16),
++        ("write-only", 0, 32),
++        ("same-resource", 1, 1),
++    ] {
++        let mut tracker = HazardTracker::default();
++        let mut times = Vec::new();
++        let mut count = 0;
++        for round in 0..10 {
++            tracker.clear();
++            let start = Instant::now();
++            let mut barriers = 0;
++            let n = 1_000_000 / (reads + usize::from(writers != 0));
++            for i in 0..n {
++                for &tok in &tokens[..reads] {
++                    let req = tracker.record_access(
++                        &reg,
++                        black_box(tok),
++                        stage_mask::FRAGMENT,
++                        ACCESS_READ,
++                    );
++                    barriers += usize::from(black_box(req).is_some());
++                }
++                if writers != 0 {
++                    let slot = if label == "same-resource" {
++                        0
++                    } else {
++                        reads + i % writers
++                    };
++                    let req = tracker.record_access(
++                        &reg,
++                        black_box(tokens[slot]),
++                        stage_mask::COMPUTE,
++                        ACCESS_WRITE,
++                    );
++                    barriers += usize::from(black_box(req).is_some());
++                }
++            }
++            let elapsed = start.elapsed().as_nanos();
++            if round > 0 {
++                times.push(elapsed);
++                assert_eq!(count, barriers);
++            }
++            count = barriers;
++        }
++        times.sort_unstable();
++        println!(
++            "{label} median_ns={} barriers={count}",
++            times[times.len() / 2]
++        );
++    }
++}
+diff --git a/rust/metal-plan/src/resource.rs b/rust/metal-plan/src/resource.rs
+index c803465..b23cfe2 100644
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -1278,6 +1278,15 @@ impl ResourceRegistry {
+         })
+     }
+ 
++    /// Iterate the current address space without allocating a snapshot of the registry.
++    pub fn live_tokens(&self) -> impl Iterator<Item = NmResourceToken> + '_ {
++        self.resources.values().filter_map(|res| {
++            (res.state == ResourceLifecycleState::Live
++                && res.descriptor.gpu_addr.address_space_generation == self.address_space_generation)
++                .then_some(res.descriptor.token)
++        })
++    }
++
+     #[inline]
+     pub fn get_live(&self, token: NmResourceToken) -> Result<&ManagedResource, ResourceError> {
+         let res = self
+diff --git a/rust/metal-plan/src/sync.rs b/rust/metal-plan/src/sync.rs
+index aa37265..4551846 100644
+--- a/rust/metal-plan/src/sync.rs
++++ b/rust/metal-plan/src/sync.rs
+@@ -31,10 +31,18 @@ pub enum CacheAction {
+     MakeCpuVisible(NmResourceToken),
+ }
+ 
++// A lost CPU write record can require a clean without proving that the CPU
++// overwrote the GPU's data. In that case both directions need maintenance.
++#[derive(Debug, Default, Clone, Copy)]
++struct CacheState {
++    cpu_dirty: bool,
++    gpu_dirty: bool,
++}
++
+ /// Obeys `NmVisibilityContract` supplied by the platform backend — never guesses coherence rules.
+ #[derive(Debug, Default)]
+ pub struct CacheOwnershipTracker {
+-    owners: FxHashMap<u64, CacheOwner>,
++    states: FxHashMap<u64, CacheState>,
+     /// Optional monotonic Bloom filter recording every `token.id` ever marked `GpuDirty`.
+     gpu_dirty_filter: Option<Arc<AtomicBloom128K>>,
+     /// Optional exact leaf mirror of currently-`GpuDirty` `token.id`s (updated only on
+@@ -49,7 +57,7 @@ impl CacheOwnershipTracker {
+         mirror: Arc<RwLock<FxHashSet<u64>>>,
+     ) -> Self {
+         Self {
+-            owners: FxHashMap::default(),
++            states: FxHashMap::default(),
+             gpu_dirty_filter: Some(filter),
+             gpu_dirty_mirror: Some(mirror),
+         }
+@@ -74,30 +82,45 @@ impl CacheOwnershipTracker {
+     }
+ 
+     pub fn mark_cpu_written(&mut self, token: NmResourceToken) {
+-        if self.owners.insert(token.id, CacheOwner::CpuDirty) == Some(CacheOwner::GpuDirty) {
++        let state = CacheState { cpu_dirty: true, gpu_dirty: false };
++        if self.states.insert(token.id, state).is_some_and(|old| old.gpu_dirty) {
+             self.mirror_remove_dirty(token.id);
+         }
+     }
+ 
++    /// Request a conservative clean without revoking GPU ownership or its mirror.
++    pub fn mark_possible_cpu_write(&mut self, token: NmResourceToken) {
++        self.states.entry(token.id).or_default().cpu_dirty = true;
++    }
++
+     pub fn mark_gpu_written(&mut self, token: NmResourceToken) {
+-        if self.owners.get(&token.id) == Some(&CacheOwner::GpuDirty) {
++        let state = self.states.entry(token.id).or_default();
++        state.cpu_dirty = false;
++        if state.gpu_dirty {
+             return;
+         }
++        state.gpu_dirty = true;
+         if let Some(ref f) = self.gpu_dirty_filter {
+             f.insert(token.id);
+         }
+-        self.owners.insert(token.id, CacheOwner::GpuDirty);
+         self.mirror_insert_dirty(token.id);
+     }
+ 
+     pub fn remove(&mut self, token: NmResourceToken) {
+-        if self.owners.remove(&token.id) == Some(CacheOwner::GpuDirty) {
++        if self.states.remove(&token.id).is_some_and(|old| old.gpu_dirty) {
+             self.mirror_remove_dirty(token.id);
+         }
+     }
+ 
+     pub fn owner(&self, token: NmResourceToken) -> CacheOwner {
+-        self.owners.get(&token.id).copied().unwrap_or(CacheOwner::Clean)
++        let state = self.states.get(&token.id).copied().unwrap_or_default();
++        if state.gpu_dirty {
++            CacheOwner::GpuDirty
++        } else if state.cpu_dirty {
++            CacheOwner::CpuDirty
++        } else {
++            CacheOwner::Clean
++        }
+     }
+ 
+     pub fn prepare_for_gpu(&mut self, desc: &NmResourceDescriptor, gpu_access: u32) -> CacheAction {
+@@ -110,7 +133,7 @@ impl CacheOwnershipTracker {
+         gpu_access: u32,
+         is_verified_managed_nocopy: bool,
+     ) -> CacheAction {
+-        // Check cheap descriptor/flag early-outs BEFORE probing `self.owners` HashMap.
++        // Check cheap descriptor/flag early-outs BEFORE probing `self.states` HashMap.
+         if is_verified_managed_nocopy {
+             return CacheAction::None;
+         }
+@@ -121,7 +144,7 @@ impl CacheOwnershipTracker {
+         if !needs_clean && (gpu_access & ACCESS_WRITE) == 0 {
+             return CacheAction::None;
+         }
+-        let owner = self.owners.get(&desc.token.id).copied().unwrap_or(CacheOwner::Clean);
++        let state = self.states.get(&desc.token.id).copied().unwrap_or_default();
+ 
+         // Non-IOSurface host-imported buffers (`newBufferWithBytesNoCopy:` & buffer-backed
+         // textures) are CPU write-back cached and GPU non-cacheable on Adreno 740/750. Metal
+@@ -139,9 +162,9 @@ impl CacheOwnershipTracker {
+         let is_non_iosurface_host_import = needs_clean
+             && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16;
+         let action = if needs_clean
+-            && (owner == CacheOwner::CpuDirty
++            && (state.cpu_dirty
+                 || (is_non_iosurface_host_import
+-                    && owner != CacheOwner::GpuDirty
++                    && !state.gpu_dirty
+                     && (gpu_access & (ACCESS_READ | ACCESS_EXEC)) != 0))
+         {
+             CacheAction::MakeGpuVisible(desc.token)
+@@ -150,38 +173,32 @@ impl CacheOwnershipTracker {
+         };
+ 
+         if (gpu_access & ACCESS_WRITE) != 0 {
+-            if owner != CacheOwner::GpuDirty {
+-                if let Some(ref f) = self.gpu_dirty_filter {
+-                    f.insert(desc.token.id);
+-                }
+-                self.mirror_insert_dirty(desc.token.id);
+-                self.owners.insert(desc.token.id, CacheOwner::GpuDirty);
+-            }
+-        } else if matches!(action, CacheAction::MakeGpuVisible(_)) {
+-            if owner == CacheOwner::GpuDirty {
+-                self.mirror_remove_dirty(desc.token.id);
++            if !state.gpu_dirty || state.cpu_dirty {
++                self.mark_gpu_written(desc.token);
+             }
+-            self.owners.insert(desc.token.id, CacheOwner::Clean);
++        } else if state.cpu_dirty {
++            self.states.insert(desc.token.id, CacheState { cpu_dirty: false, ..state });
+         }
+         action
+     }
+ 
+     pub fn prepare_for_cpu_read(&mut self, desc: &NmResourceDescriptor) -> CacheAction {
+-        let owner = self.owners.get(&desc.token.id).copied().unwrap_or(CacheOwner::Clean);
++        let Some(state) = self.states.get_mut(&desc.token.id) else {
++            return CacheAction::None;
++        };
++        if !state.gpu_dirty {
++            return CacheAction::None;
++        }
++        state.gpu_dirty = false;
++        self.mirror_remove_dirty(desc.token.id);
+         let needs_inv = (desc.visibility.capability_flags
+             & visibility_flags::REQUIRES_CPU_INVALIDATE_AFTER_GPU)
+             != 0
+             || desc.visibility.coherency_mode == CoherencyMode::HostImportExplicitMaint as u32;
+ 
+-        if owner == CacheOwner::GpuDirty && needs_inv {
+-            self.owners.insert(desc.token.id, CacheOwner::Clean);
+-            self.mirror_remove_dirty(desc.token.id);
++        if needs_inv {
+             CacheAction::MakeCpuVisible(desc.token)
+         } else {
+-            if owner == CacheOwner::GpuDirty {
+-                self.owners.insert(desc.token.id, CacheOwner::Clean);
+-                self.mirror_remove_dirty(desc.token.id);
+-            }
+             CacheAction::None
+         }
+     }
+@@ -624,11 +641,13 @@ pub struct HazardTracker {
+     root_states: FxHashMap<(u64, u32, u16, u16), AccessSummary>,
+     heap_states: FxHashMap<(u64, u32), HeapHazardState>,
+     heap_state_pool: Vec<HeapHazardState>,
+-    /// R7: Split domain generation counters (`whole_gen` for standalone roots, `heap_gen` for heaps)
+-    /// guarding a 256-slot direct-mapped exact RO dedup cache hashed by `(token.id, stage_mask)` so
+-    /// Vertex and Fragment reads of the same UBO/texture never self-evict each other.
+-    whole_gen: u64,
+-    heap_gen: u64,
++    /// Reads still match the full token and stage. A write invalidates the stripe
++    /// for the *backing* root, including every view. Collisions cost a miss only.
++    /// Keep a shared stripe for all heap/subrange hazards.
++    // A shared upper word invalidates every stripe in O(1) at batch and
++    // registry boundaries. A local counter wrap advances the upper word.
++    ro_epoch: u64,
++    ro_versions: [u32; 65],
+     ro_cache: [(u64, u32, u16, u16, u32, u32, u64, u8); 256],
+     /// R7/v410: 512-slot direct-mapped `(registry_id, domain_epoch, root_key -> AliasDomain)` cache
+     /// (O(1) single-slot probe; retained across `clear()`, seeded in `prepare_batch_impl`, invalidated on epoch bump).
+@@ -643,8 +662,8 @@ impl Default for HazardTracker {
+             root_states: FxHashMap::default(),
+             heap_states: FxHashMap::default(),
+             heap_state_pool: Vec::new(),
+-            whole_gen: 1,
+-            heap_gen: 1,
++            ro_epoch: 1 << 32,
++            ro_versions: [0; 65],
+             ro_cache: [(0, 0, 0, 0, 0, 0, 0, 0); 256],
+             domain_cache: [None; 512],
+             cached_reg_id: 0,
+@@ -654,6 +673,31 @@ impl Default for HazardTracker {
+ }
+ 
+ impl HazardTracker {
++    const HEAP_STRIPE: usize = 64;
++
++    #[inline]
++    fn read_version(&self, stripe: usize) -> u64 {
++        self.ro_epoch | u64::from(self.ro_versions[stripe])
++    }
++
++    #[inline]
++    fn invalidate_reads(&mut self, stripe: usize) {
++        let version = &mut self.ro_versions[stripe];
++        *version = version.wrapping_add(1);
++        if *version == 0 {
++            self.invalidate_all_reads();
++        }
++    }
++
++    #[inline]
++    fn invalidate_all_reads(&mut self) {
++        self.ro_epoch = self.ro_epoch.wrapping_add(1 << 32);
++        if self.ro_epoch == 0 {
++            self.ro_cache.fill((0, 0, 0, 0, 0, 0, 0, 0));
++            self.ro_epoch = 1 << 32;
++        }
++    }
++
+     #[inline]
+     fn root_key(tok: NmResourceToken) -> (u64, u32, u16, u16) {
+         (tok.id, tok.generation, tok.kind, tok.flags)
+@@ -813,8 +857,7 @@ impl HazardTracker {
+         let mut flush_gpu_writes = false;
+         let mut invalidate_gpu_reads = false;
+ 
+-        // R5: Invalidate both `ro_cache` (via whole_gen + heap_gen) and `domain_cache` BEFORE the
+-        // `ro_cache` fast-path whenever the registry instance or its membership/epoch changed.
++        // Invalidate before any fast-path lookup when the registry changes.
+         let reg_id = registry.registry_id();
+         let dom_epoch = registry.domain_epoch();
+         if self.cached_reg_id != reg_id || self.cached_domain_epoch != dom_epoch {
+@@ -823,27 +866,16 @@ impl HazardTracker {
+             if dom_epoch == 0 {
+                 self.domain_cache = [None; 512];
+             }
+-            self.whole_gen = self.whole_gen.wrapping_add(1);
+-            self.heap_gen = self.heap_gen.wrapping_add(1);
+-            if self.whole_gen == 0 || self.heap_gen == 0 {
+-                if self.whole_gen == 0 {
+-                    self.whole_gen = 1;
+-                }
+-                if self.heap_gen == 0 {
+-                    self.heap_gen = 1;
+-                }
+-                self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 256];
+-            }
++            self.invalidate_all_reads();
+         }
+ 
+         let cur_writes = (access_mask & ACCESS_WRITE) != 0;
+         let cur_reads = (access_mask & (ACCESS_READ | ACCESS_EXEC)) != 0;
+ 
+-        // R5 direct-mapped 32-slot RO dedup fast-path (split whole_gen vs heap_gen): O(1) single-slot
+-        // check instead of linear scan.
++        // Exact read-only hit without repeating the registry and alias lookup.
+         if !cur_writes && (push_access || !clear_history) {
+             let (id, g, k, fl, sm, am, cg, dom) = self.ro_cache[Self::ro_slot(token.id, stage_mask)];
+-            let expected_gen = if dom == 0 { self.whole_gen } else { self.heap_gen };
++            let expected_gen = self.read_version(dom as usize);
+             if id == token.id
+                 && g == token.generation
+                 && k == token.kind
+@@ -859,8 +891,10 @@ impl HazardTracker {
+         let mut domain_is_heap = false;
+         let mut touches_cross_domain = false;
+ 
++        let backing_id;
+         match self.lookup_alias_domain(registry, token) {
+             AliasDomain::WholeRoot(root) => {
++                backing_id = root.id;
+                 let rkey = Self::root_key(root);
+                 if !push_access && !clear_history {
+                     if let Some(entry) = self.root_states.get(&rkey) {
+@@ -993,6 +1027,7 @@ impl HazardTracker {
+                 }
+             }
+             AliasDomain::WholeHeap(heap_tok) => {
++                backing_id = heap_tok.id;
+                 domain_is_heap = true;
+                 touches_cross_domain = self.root_states.contains_key(&Self::root_key(heap_tok));
+                 let hkey = Self::heap_key(heap_tok);
+@@ -1064,6 +1099,7 @@ impl HazardTracker {
+                 }
+             }
+             AliasDomain::HeapUnrangedChild { heap_token, .. } => {
++                backing_id = heap_token.id;
+                 domain_is_heap = true;
+                 touches_cross_domain = self.root_states.contains_key(&Self::root_key(heap_token));
+                 let hkey = Self::heap_key(heap_token);
+@@ -1113,6 +1149,7 @@ impl HazardTracker {
+                 }
+             }
+             AliasDomain::HeapRange(hr) => {
++                backing_id = hr.heap_token.id;
+                 domain_is_heap = true;
+                 if let Some(whole_root_entry) = self.root_states.get(&Self::root_key(hr.heap_token)) {
+                     touches_cross_domain = true;
+@@ -1339,34 +1376,21 @@ impl HazardTracker {
+             }
+         }
+ 
++        let stripe = Self::domain_slot(backing_id) % Self::HEAP_STRIPE;
+         if cur_writes || (clear_history && src_stages != 0) {
+-            let bump_whole = !domain_is_heap || touches_cross_domain;
+-            let bump_heap = domain_is_heap || touches_cross_domain;
+-            if bump_whole {
+-                self.whole_gen = self.whole_gen.wrapping_add(1);
+-                if self.whole_gen == 0 {
+-                    self.whole_gen = 1;
+-                    for slot in &mut self.ro_cache {
+-                        if slot.7 == 0 {
+-                            *slot = (0, 0, 0, 0, 0, 0, 0, 0);
+-                        }
+-                    }
+-                }
++            if !domain_is_heap || touches_cross_domain {
++                self.invalidate_reads(stripe);
+             }
+-            if bump_heap {
+-                self.heap_gen = self.heap_gen.wrapping_add(1);
+-                if self.heap_gen == 0 {
+-                    self.heap_gen = 1;
+-                    for slot in &mut self.ro_cache {
+-                        if slot.7 != 0 {
+-                            *slot = (0, 0, 0, 0, 0, 0, 0, 0);
+-                        }
+-                    }
+-                }
++            if domain_is_heap || touches_cross_domain {
++                self.invalidate_reads(Self::HEAP_STRIPE);
+             }
+         } else if push_access && src_stages == 0 {
+-            let dom: u8 = if domain_is_heap || touches_cross_domain { 1 } else { 0 };
+-            let mgen = if dom == 0 { self.whole_gen } else { self.heap_gen };
++            let dom = if domain_is_heap || touches_cross_domain {
++                Self::HEAP_STRIPE
++            } else {
++                stripe
++            };
++            let mgen = self.read_version(dom);
+             let idx = Self::ro_slot(token.id, stage_mask);
+             self.ro_cache[idx] = (
+                 token.id,
+@@ -1376,7 +1400,7 @@ impl HazardTracker {
+                 stage_mask,
+                 access_mask,
+                 mgen,
+-                dom,
++                dom as u8,
+             );
+         }
+ 
+@@ -1399,17 +1423,7 @@ impl HazardTracker {
+         // `domain_cache` entries are tagged with `(registry_id, domain_epoch)` and invalidated in
+         // `record_access_inner` whenever either changes, so skipping zero-fill here preserves warm
+         // alias-domain hits across submits.
+-        self.whole_gen = self.whole_gen.wrapping_add(1);
+-        self.heap_gen = self.heap_gen.wrapping_add(1);
+-        if self.whole_gen == 0 || self.heap_gen == 0 {
+-            if self.whole_gen == 0 {
+-                self.whole_gen = 1;
+-            }
+-            if self.heap_gen == 0 {
+-                self.heap_gen = 1;
+-            }
+-            self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 256];
+-        }
++        self.invalidate_all_reads();
+         for (_, mut st) in self.heap_states.drain() {
+             if self.heap_state_pool.len() < 128
+                 && st.ranges.capacity() <= 8192
+@@ -1461,3 +1475,6 @@ impl HazardTracker {
+         self.heap_states.values().map(|s| s.written_ranges.len()).sum()
+     }
+ }
++
++#[cfg(test)]
++mod read_stripe_tests;
+diff --git a/rust/metal-plan/src/sync/read_stripe_tests.rs b/rust/metal-plan/src/sync/read_stripe_tests.rs
+new file mode 100644
+index 0000000..634a56d
+--- /dev/null
++++ b/rust/metal-plan/src/sync/read_stripe_tests.rs
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++use super::*;
++use crate::{HeapSubRange, MemoryLimits};
++use native_metal_schema::{
++    ADRENO740_VA_START, CoherencyMode, ImageLayout, NmGpuAddress, PixelFormat, ResourceKind,
++};
++
++#[test]
++fn independent_stripes_and_wrap_do_not_revalidate_cached_reads() {
++    let mut h = HazardTracker::default();
++    let original = h.read_version(7);
++    h.ro_cache[2] = (11, 1, 1, 0, 2, ACCESS_READ, original, 7);
++    h.invalidate_reads(8);
++    assert_eq!(h.read_version(7), original);
++    assert_ne!(h.read_version(8), original);
++    h.ro_versions[7] = u32::MAX;
++    h.invalidate_reads(7);
++    assert_eq!(h.ro_versions[7], 0);
++    assert_ne!(h.read_version(7), original);
++    h.ro_epoch = u64::from(u32::MAX) << 32;
++    h.clear();
++    assert_eq!(h.read_version(7), original);
++    assert_eq!(h.ro_cache[2].6, 0);
++}
++
++fn registered_aliases() -> (ResourceRegistry, Vec<NmResourceToken>) {
++    let mut registry = ResourceRegistry::new(1, MemoryLimits::default());
++    let mut tokens = Vec::new();
++    let mut add = |id: u64, parent: Option<usize>, offset: u64, size: u64, range: bool| {
++        let parent = parent.map(|i| tokens[i]);
++        let va = if let Some(t) = parent {
++            RegistryView::Live(&registry)
++                .get_descriptor(t)
++                .unwrap()
++                .gpu_addr
++                .va
++                + offset
++        } else {
++            ADRENO740_VA_START + id * 0x100000
++        };
++        let kind = if id == 811 {
++            ResourceKind::Heap
++        } else {
++            ResourceKind::Buffer
++        };
++        let descriptor = NmResourceDescriptor {
++            token: NmResourceToken {
++                id,
++                generation: 1,
++                kind: kind as u16,
++                flags: 0,
++            },
++            gpu_addr: NmGpuAddress {
++                va,
++                address_space_generation: 1,
++                size_bytes: size,
++                align_bytes: 4096,
++                flags: 0,
++            },
++            visibility: ResourceRegistry::default_visibility_for(
++                CoherencyMode::OwnedCoherent,
++                false,
++            ),
++            layout: ImageLayout::Linear as u16,
++            pixel_format: PixelFormat::None as u16,
++            width: size as u32,
++            height: 1,
++            stride_bytes: size as u32,
++        };
++        let region = range.then(|| HeapSubRange {
++            heap_token: parent.unwrap(),
++            offset,
++            size,
++        });
++        tokens.push(
++            registry
++                .register_resource(descriptor, parent, region)
++                .unwrap(),
++        );
++    };
++    let stripe = |id| HazardTracker::domain_slot(id) % HazardTracker::HEAP_STRIPE;
++    let collision = (100..4096).find(|&x| stripe(x) == stripe(99)).unwrap();
++    // A root, a nested view tree, a colliding root and its own view.
++    add(99, None, 0, 262144, false);
++    add(2, Some(0), 0, 65536, false);
++    add(4, Some(1), 0, 65536, false);
++    add(collision, None, 0, 262144, false);
++    add(5, Some(3), 0, 65536, false);
++    // An entire heap, siblings and nested unranged aliases.
++    add(811, None, 0, 262144, false);
++    add(7, Some(5), 0, 65536, false);
++    add(8, Some(6), 0, 65536, false);
++    add(9, Some(5), 0, 65536, false);
++    // A range backed by a standalone root crosses both invalidation domains.
++    add(10, Some(0), 0, 65536, true);
++    for (k, (offset, size)) in [
++        (0, 8192),
++        (4096, 8192),
++        (4096, 0),
++        (4096, 0),
++        (65536, 32768),
++        (0, 131072),
++        (12288, 16384),
++    ]
++    .into_iter()
++    .enumerate()
++    {
++        add(12 + k as u64, Some(5), offset, size, true);
++    }
++    (registry, tokens)
++}
++
++#[test]
++fn aliases_and_collisions_match_uncached_accesses() {
++    let (r1, tokens) = registered_aliases();
++    let (r2, other) = registered_aliases();
++    assert_eq!(tokens, other);
++    let mut h = HazardTracker::default();
++    let mut reference = HazardTracker::default();
++    let mut seed = 0x743d29u64;
++    for i in 0..100_000 {
++        let reg = if (i / 353) % 2 == 0 { &r1 } else { &r2 };
++        if i % 2039 == 0 {
++            h.clear();
++            reference.clear();
++        }
++        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
++        let token = tokens[(seed >> 45) as usize % tokens.len()];
++        let access = [
++            ACCESS_READ,
++            ACCESS_WRITE,
++            ACCESS_READ | ACCESS_WRITE,
++            ACCESS_EXEC,
++        ][(seed >> 10) as usize % 4];
++        let stage = 1 << ((seed >> 26) % 5);
++        let run = |tracker: &mut HazardTracker| {
++            if i % 2 == 0 {
++                tracker.seed_alias_domain(
++                    reg.registry_id(),
++                    reg.domain_epoch(),
++                    token,
++                    reg.alias_domain(token),
++                );
++            }
++            tracker.record_access_inner(
++                RegistryView::Live(reg),
++                token,
++                stage,
++                access,
++                (seed >> 31) & 1 == 0,
++                ((seed >> 31) & 3) == 0 || ((seed >> 31) & 3) == 3,
++            )
++        };
++        reference.ro_cache.fill((0, 0, 0, 0, 0, 0, 0, 0));
++        assert_eq!(run(&mut h), run(&mut reference), "access {i}");
++    }
++}
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index f165a26..0d0190f 100644
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -618,7 +618,7 @@ struct DeviceInner {
+     root_cleaned_cpu_gen: metal_plan::FxHashMap<u64, u32>,
+     /// R16-1: Pending dirty byte range on a root BO for range-scoped Managed NoCopy `dc cvac`
+     /// (`None` = full BO dirty; `Some((start, end))` = union of `didModifyRange:` intervals).
+-    root_dirty_byte_range: metal_plan::FxHashMap<u64, Option<(u64, u64)>>,
++    root_dirty_byte_range: metal_plan::FxHashMap<u64, DirtyByteRange>,
+     /// R15-1: Reusable Phase 3 set of verified Managed NoCopy root IDs for O(1) lookup.
+     managed_roots_phase3: metal_plan::FxHashSet<u64>,
+     /// Lazily allocated persistent 2 MiB zeroed scratch BO for Sysmem Hardware LRZ:
+@@ -664,7 +664,7 @@ struct DeviceInner {
+     /// R14-1A: Reusable scratch state for Phase 1 `prepare_inprocess_in_place_with_scratch`.
+     prepare_scratch: metal_plan::PrepareScratch,
+     /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
+-    clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
++    clean_roots_scratch: Vec<(NmResourceToken, bool)>, // (root, managed NoCopy)
+     scoped_imports_scratch: Vec<ScopedImportAccess>,
+     scoped_idx_scratch: metal_plan::FxHashMap<u64, usize>,
+     lease_ancestors_scratch: Vec<(NmResourceToken, u32)>,
+@@ -692,8 +692,10 @@ struct BatchPools {
+ const MAX_POOLED_PLANS: usize = 16;
+ const MAX_POOLED_WIRE_BUFS: usize = 4;
+ const MAX_POOLED_WIRE_BUF_CAP: usize = 8 * 1024 * 1024;
+-/// High-water bound for non-blocking `pending_destroys` queue before a synchronous drain.
++/// High-water bound for deferred destroys before a synchronous drain.
+ const PENDING_DESTROYS_HIGH_WATER: usize = 256;
++/// Maximum distinct CPU-written tokens before a nonblocking drain or full invalidation.
++const PENDING_CPU_WRITES_HIGH_WATER: usize = 256;
+ #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+ const XNU_BATCH_FLAGS: u32 = native_metal_schema::batch_flags::RELEASE_NO_SAMPLING
+     | native_metal_schema::batch_flags::ALLOW_GMEM_BINNING
+@@ -867,6 +869,17 @@ enum RootBoCheck {
+ }
+ 
+ impl DeviceInner {
++    fn finish_cpu_clean(&mut self, root_id: u64, cpu_gen: u32, managed: bool) {
++        // A drain may have merged a newer range while cache maintenance ran unlocked.
++        // Leave both the range and the invalidated clean generation intact in that case.
++        if self.root_cpu_write_gen.get(&root_id).copied().unwrap_or(0) == cpu_gen {
++            self.root_dirty_byte_range.remove(&root_id);
++            if managed {
++                self.root_cleaned_cpu_gen.insert(root_id, cpu_gen);
++            }
++        }
++    }
++
+     #[inline]
+     fn root_bo_token(&self, tok: NmResourceToken) -> NmResourceToken {
+         if (tok.id & VIEW_TOKEN_TAG) == 0 {
+@@ -1445,6 +1458,42 @@ pub struct NmV2CachedRenderPipeline {
+     inner: Arc<metal_plan::PrebuiltRenderPipeline>,
+ }
+ 
++/// Half-open byte interval, relative to the token on enqueue and to the root on drain.
++/// `None` covers the whole BO and subsumes all narrower writes.
++type DirtyByteRange = Option<(u64, u64)>;
++
++struct PendingClean {
++    root_id: u64,
++    cpu_gen: u32,
++    managed: bool,
++    ptr: usize,
++    len: usize,
++}
++
++#[derive(Default)]
++struct PendingNotifications {
++    writes: metal_plan::FxHashMap<NmResourceToken, DirtyByteRange>,
++    overflow_all_dirty: bool,
++    // Keep queued tokens visible to writers until request_destroy has invalidated them.
++    destroys: Vec<NmResourceToken>,
++}
++
++fn merge_dirty_range<K: Eq + std::hash::Hash>(
++    ranges: &mut metal_plan::FxHashMap<K, DirtyByteRange>,
++    key: K,
++    incoming: DirtyByteRange,
++) {
++    ranges
++        .entry(key)
++        .and_modify(|range| {
++            *range = match (*range, incoming) {
++                (Some((s, e)), Some((start, end))) => Some((s.min(start), e.max(end))),
++                _ => None,
++            };
++        })
++        .or_insert(incoming);
++}
++
+ pub struct NmV2Device {
+     device_id: u64,
+     chip_id: u32,
+@@ -1479,14 +1528,11 @@ pub struct NmV2Device {
+     queue_id: u32,
+     #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+     status_page_ptr: Option<usize>,
+-    /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
+-    /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
++    /// A single leaf lock orders write coalescing against deferred destruction. Never
++    /// acquire inner while holding it, even for a high-water drain.
++    pending: FastMutex<PendingNotifications>,
+     has_pending_cpu_writes: std::sync::atomic::AtomicBool,
+-    pending_cpu_writes: FastMutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
+-    /// Leaf lock (always acquired AFTER `inner` if nested, never before) for non-blocking
+-    /// `nm_v2_resource_destroy` deferral when `inner` is contended by `submit` (e.g. idle pool trim).
+     has_pending_destroys: std::sync::atomic::AtomicBool,
+-    pending_destroys: Mutex<Vec<NmResourceToken>>,
+     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for non-blocking
+     /// `nm_v2_resource_alloc_in_heap` / `make_aliasable` / `set_ubwc_explicit` / `set_sample_count`
+     /// when `inner` is contended by `rt-submit` (eliminates `ws_main_thread` `__psynch_mutexwait`).
+@@ -1761,17 +1807,15 @@ impl NmV2Device {
+             return;
+         }
+         let toks = {
+-            let Ok(mut pd) = self.pending_destroys.lock() else {
++            let Ok(pending) = self.pending.lock() else {
+                 return;
+             };
+-            self.has_pending_destroys.store(false, Ordering::Release);
+-            if pd.is_empty() {
+-                return;
+-            }
+-            core::mem::take(&mut *pd)
++            pending.destroys.clone()
+         };
++        // Apply earlier writes while views still map to their roots, as in resource_destroy_impl.
++        self.drain_pending_cpu_writes(g);
+         let mut removed_mirror_views: Vec<u64> = Vec::new();
+-        for tok in toks {
++        for &tok in &toks {
+             let token_id = tok.id;
+             let key = ex_root_key(tok);
+             let is_view = g.is_view_token(token_id);
+@@ -1832,6 +1876,12 @@ impl NmV2Device {
+                 }
+             }
+         }
++        // Only the inner holder drains. Producers may have appended more destroys.
++        if let Ok(mut pending) = self.pending.lock() {
++            pending.destroys.drain(..toks.len());
++            self.has_pending_destroys
++                .store(!pending.destroys.is_empty(), Ordering::Release);
++        }
+         if !removed_mirror_views.is_empty() {
+             if let Ok(mut m) = g.view_root_mirror.write() {
+                 for id in removed_mirror_views {
+@@ -1840,84 +1890,135 @@ impl NmV2Device {
+             }
+         }
+     }
++
++    fn enqueue_cpu_writes(
++        &self,
++        tokens: impl IntoIterator<Item = NmResourceToken>,
++        range: DirtyByteRange,
++    ) -> i32 {
++        let mut tokens = tokens.into_iter().peekable();
++        let mut contended = false;
++        loop {
++            let Ok(mut pending) = self.pending.lock() else {
++                return NM_V2_ERR_FAULT;
++            };
++            if pending.overflow_all_dirty {
++                return NM_V2_OK;
++            }
++            while let Some(&tok) = tokens.peek() {
++                // Earlier writes must still drain through the view, but a later one must
++                // neither widen their range nor trigger overflow on a full queue.
++                if pending.destroys.contains(&tok) {
++                    tokens.next();
++                    continue;
++                }
++                if pending.writes.len() >= PENDING_CPU_WRITES_HIGH_WATER
++                    && !pending.writes.contains_key(&tok)
++                {
++                    if contended {
++                        // The flag covers this entire batch and every write until the next
++                        // locked drain. No allocation proportional to the batch size.
++                        pending.overflow_all_dirty = true;
++                        pending.writes.clear();
++                        self.has_pending_cpu_writes.store(true, Ordering::Release);
++                        return NM_V2_OK;
++                    }
++                    break;
++                }
++                merge_dirty_range(&mut pending.writes, tok, range);
++                contended = false;
++                tokens.next();
++            }
++            if !pending.writes.is_empty() {
++                self.has_pending_cpu_writes.store(true, Ordering::Release);
++            }
++            drop(pending);
++            if tokens.peek().is_none() {
++                return NM_V2_OK;
++            }
++            // didModifyRange: may hold its own leaf lock. Never wait for inner.
++            // Recheck the queue and the unconsumed token after dropping the leaf.
++            match self.inner.try_lock() {
++                Ok(mut g) => self.drain_pending_cpu_writes(&mut g),
++                Err(std::sync::TryLockError::WouldBlock) => contended = true,
++                Err(std::sync::TryLockError::Poisoned(_)) => return NM_V2_ERR_FAULT,
++            }
++        }
++    }
++
+     fn drain_pending_cpu_writes(&self, g: &mut DeviceInner) {
+-        self.drain_pending_heap_ops(g);
+         if !self.has_pending_cpu_writes.load(Ordering::Acquire) {
++            self.drain_pending_heap_ops(g);
+             return;
+         }
+-        let toks = {
+-            let Ok(mut pw) = self.pending_cpu_writes.lock() else {
++        let (toks, overflow_all_dirty) = {
++            let Ok(mut pending) = self.pending.lock() else {
+                 return;
+             };
+             self.has_pending_cpu_writes.store(false, Ordering::Relaxed);
+-            if pw.is_empty() {
+-                return;
+-            }
+-            core::mem::take(&mut *pw)
++            (
++                core::mem::take(&mut pending.writes),
++                core::mem::take(&mut pending.overflow_all_dirty),
++            )
+         };
+-        for (tok, range_opt) in toks {
+-            let root_tok = g.root_bo_token(tok);
+-            let entry = g.root_cpu_write_gen.entry(root_tok.id).or_insert(0);
++        // Take the writes first so we see every heap registration that preceded them.
++        self.drain_pending_heap_ops(g);
++        let mut dirty_root = |id, range| {
++            let entry = g.root_cpu_write_gen.entry(id).or_insert(0);
+             *entry = entry.wrapping_add(1);
+-            g.root_cleaned_cpu_gen.remove(&root_tok.id);
++            g.root_cleaned_cpu_gen.remove(&id);
++            merge_dirty_range(&mut g.root_dirty_byte_range, id, range);
++        };
++        if overflow_all_dirty {
++            // Cover every live BO once, including roots of deferred heap allocations.
++            // Views need a possible clean too, but never their own root metadata.
++            // Overflow lost the write set, so no GPU ownership can be revoked.
++            for tok in g.registry.live_tokens() {
++                if tok.id & VIEW_TOKEN_TAG == 0 {
++                    dirty_root(tok.id, None);
++                } else if !g.view_to_root.get(&tok.id)
++                    .is_some_and(|&root| g.registry.get_live(root).is_ok())
++                {
++                    continue;
++                }
++                g.cache.mark_possible_cpu_write(tok);
++            }
++            return;
++        }
++        for (tok, range_opt) in toks {
++            // A write can race destroy. Validate both tokens before touching ID-keyed state.
++            let Ok(resource) = g.registry.get_live(tok) else {
++                continue;
++            };
++            let root = if tok.id & VIEW_TOKEN_TAG == 0 {
++                resource
++            } else {
++                let Some(&root_tok) = g.view_to_root.get(&tok.id) else {
++                    continue;
++                };
++                let Ok(root) = g.registry.get_live(root_tok) else {
++                    continue;
++                };
++                root
++            };
++            let root_tok = root.descriptor.token;
+             g.cache.mark_cpu_written(tok);
+             if root_tok != tok {
+                 g.cache.mark_cpu_written(root_tok);
+             }
+             // R16-1: Merge root-relative dirty byte interval (`None` = full BO dirty).
+-            let incoming: Option<(u64, u64)> = match range_opt {
+-                None => None,
+-                Some((off, len)) => {
+-                    if len == 0 {
+-                        Some((0, 0))
+-                    } else if let Ok(root_meta) = g.registry.get_live(root_tok) {
+-                        let root_va = root_meta.descriptor.gpu_addr.va;
+-                        let root_sz = root_meta.descriptor.gpu_addr.size_bytes;
+-                        let view_bounds = if root_tok == tok {
+-                            Some((0u64, root_sz))
+-                        } else {
+-                            g.registry.get_live(tok).ok().and_then(|vm| {
+-                                let base = vm.descriptor.gpu_addr.va.checked_sub(root_va)?;
+-                                Some((base, vm.descriptor.gpu_addr.size_bytes))
+-                            })
+-                        };
+-                        match view_bounds.and_then(|(base, view_sz)| {
+-                            let view_end = off.checked_add(len)?;
+-                            if view_end > view_sz {
+-                                return None;
+-                            }
+-                            let root_start = base.checked_add(off)?;
+-                            let root_end = root_start.checked_add(len)?;
+-                            if root_end <= root_sz {
+-                                Some((root_start, root_end))
+-                            } else {
+-                                None
+-                            }
+-                        }) {
+-                            Some((s, e)) => Some((s, e)),
+-                            None => None,
+-                        }
+-                    } else {
+-                        None
+-                    }
+-                }
+-            };
+-            match (g.root_dirty_byte_range.get(&root_tok.id).copied(), incoming) {
+-                (Some(None), _) | (_, None) => {
+-                    g.root_dirty_byte_range.insert(root_tok.id, None);
+-                }
+-                (None, Some((s, e))) => {
+-                    if e > s {
+-                        g.root_dirty_byte_range.insert(root_tok.id, Some((s, e)));
+-                    }
++            let incoming = range_opt.and_then(|(start, end)| {
++                let addr = resource.descriptor.gpu_addr;
++                let root_addr = root.descriptor.gpu_addr;
++                if end > addr.size_bytes {
++                    return None;
+                 }
+-                (Some(Some((s1, e1))), Some((s2, e2))) => {
+-                    if e2 > s2 {
+-                        g.root_dirty_byte_range
+-                            .insert(root_tok.id, Some((s1.min(s2), e1.max(e2))));
+-                    }
+-                }
+-            }
++                let base = addr.va.checked_sub(root_addr.va)?;
++                let start = base.checked_add(start)?;
++                let end = base.checked_add(end)?;
++                (end <= root_addr.size_bytes).then_some((start, end))
++            });
++            dirty_root(root_tok.id, incoming);
+         }
+     }
+ }
+@@ -1999,9 +2100,11 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
+         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+         status_page_ptr,
+         has_pending_cpu_writes: std::sync::atomic::AtomicBool::new(false),
+-        pending_cpu_writes: FastMutex::new(Vec::with_capacity(64)),
++        pending: FastMutex::new(PendingNotifications {
++            destroys: Vec::with_capacity(64),
++            ..Default::default()
++        }),
+         has_pending_destroys: std::sync::atomic::AtomicBool::new(false),
+-        pending_destroys: Mutex::new(Vec::with_capacity(64)),
+         has_pending_heap_ops: std::sync::atomic::AtomicBool::new(false),
+         pending_heap_ops: FastMutex::new(Vec::with_capacity(128)),
+         pools: std::sync::Arc::clone(&pools),
+@@ -4336,12 +4439,12 @@ fn resource_destroy_impl(
+                     }
+                 }
+                 let need_drain = {
+-                    let Ok(mut pd) = d.pending_destroys.lock() else {
++                    let Ok(mut pending) = d.pending.lock() else {
+                         return (NM_V2_ERR_FAULT, NM_V2_DESTROY_FAILED);
+                     };
+-                    pd.push(tok);
++                    pending.destroys.push(tok);
+                     d.has_pending_destroys.store(true, Ordering::Release);
+-                    pd.len() >= PENDING_DESTROYS_HIGH_WATER
++                    pending.destroys.len() >= PENDING_DESTROYS_HIGH_WATER
+                 };
+                 if need_drain {
+                     let mut unlocked_frees = Vec::new();
+@@ -5587,13 +5690,8 @@ pub extern "C" fn nm_v2_resource_mark_cpu_written(
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let d = unsafe { &*dev };
+-        let Ok(mut pw) = d.pending_cpu_writes.lock() else {
+-            return NM_V2_ERR_FAULT;
+-        };
+         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+-        pw.push((tok, None));
+-        d.has_pending_cpu_writes.store(true, Ordering::Release);
+-        NM_V2_OK
++        d.enqueue_cpu_writes([tok], None)
+     })
+ }
+ 
+@@ -5617,28 +5715,11 @@ pub unsafe extern "C" fn nm_v2_resources_mark_cpu_written_batch(
+             return NM_V2_ERR_INVALID_ARG;
+         }
+         let d = unsafe { &*dev };
+-        let Ok(mut pw) = d.pending_cpu_writes.lock() else {
+-            return NM_V2_ERR_FAULT;
+-        };
+         let slice = unsafe { std::slice::from_raw_parts(infos, count) };
+-        pw.reserve(count);
+-        let mut pushed = false;
+-        for info in slice {
+-            if info.token_id != 0 {
+-                let tok = token_from_raw(
+-                    info.token_id,
+-                    info.token_generation,
+-                    info.token_kind,
+-                    info.token_flags,
+-                );
+-                pw.push((tok, None));
+-                pushed = true;
+-            }
+-        }
+-        if pushed {
+-            d.has_pending_cpu_writes.store(true, Ordering::Release);
+-        }
+-        NM_V2_OK
++        let tokens = slice.iter().filter(|info| info.token_id != 0).map(|info| {
++            token_from_raw(info.token_id, info.token_generation, info.token_kind, info.token_flags)
++        });
++        d.enqueue_cpu_writes(tokens, None)
+     })
+ }
+ 
+@@ -5663,13 +5744,12 @@ pub unsafe extern "C" fn nm_v2_resource_mark_cpu_written_range(
+             return NM_V2_OK;
+         }
+         let d = unsafe { &*dev };
+-        let Ok(mut pw) = d.pending_cpu_writes.lock() else {
+-            return NM_V2_ERR_FAULT;
+-        };
+         let tok = token_from_raw(token_id, token_generation, token_kind, token_flags);
+-        pw.push((tok, Some((byte_offset, byte_len))));
+-        d.has_pending_cpu_writes.store(true, Ordering::Release);
+-        NM_V2_OK
++        // An overflowing end conservatively dirties the whole BO, as does an OOB range at drain.
++        let range = byte_offset
++            .checked_add(byte_len)
++            .map(|end| (byte_offset, end));
++        d.enqueue_cpu_writes([tok], range)
+     })
+ }
+ 
+@@ -12960,7 +13040,7 @@ fn batch_commit_impl(
+             if let CacheAction::MakeGpuVisible(tok) = *action {
+                 let root_tok = if has_views { g.root_bo_token(tok) } else { tok };
+                 if !clean_roots.iter().any(|(r, _)| r.id == root_tok.id) {
+-                    clean_roots.push((root_tok, None));
++                    clean_roots.push((root_tok, false));
+                 }
+             }
+         }
+@@ -13013,7 +13093,7 @@ fn batch_commit_impl(
+                                 match root_action {
+                                     Some(CacheAction::MakeGpuVisible(r)) => {
+                                         if !clean_roots.iter().any(|(x, _)| x.id == r.id) {
+-                                            clean_roots.push((r, None));
++                                            clean_roots.push((r, false));
+                                             extra_clean_calls = extra_clean_calls.saturating_add(1);
+                                             extra_clean_bytes = extra_clean_bytes.saturating_add(
+                                                 root_desc.map_or(0, |d| d.gpu_addr.size_bytes),
+@@ -13055,7 +13135,7 @@ fn batch_commit_impl(
+                                 if cleaned_gen != Some(cur_gen)
+                                     && !clean_roots.iter().any(|(r, _)| r.id == root_tok.id)
+                                 {
+-                                    clean_roots.push((root_tok, Some((cur_gen, d.gpu_addr.size_bytes))));
++                                    clean_roots.push((root_tok, true));
+                                 }
+                             }
+                         }
+@@ -13067,7 +13147,7 @@ fn batch_commit_impl(
+                         match root_action {
+                             Some(CacheAction::MakeGpuVisible(r)) => {
+                                 if !clean_roots.iter().any(|(x, _)| x.id == r.id) {
+-                                    clean_roots.push((r, None));
++                                    clean_roots.push((r, false));
+                                     extra_clean_calls = extra_clean_calls.saturating_add(1);
+                                     extra_clean_bytes = extra_clean_bytes.saturating_add(
+                                         root_desc.map_or(0, |d| d.gpu_addr.size_bytes),
+@@ -13100,11 +13180,11 @@ fn batch_commit_impl(
+         let prof_clean_cnt = clean_roots.len();
+         let mut prof_clean_bytes = 0u64;
+         let mut prof_clean_top: Vec<(u64, u16, u64, u32, bool)> = Vec::new();
+-        let mut pending_cleans: Vec<(NmResourceToken, Option<(u32, u64)>, usize, usize)> =
+-            Vec::with_capacity(clean_roots.len());
++        let mut pending_cleans = Vec::with_capacity(clean_roots.len());
+         let mut clean_err: Option<(NmResourceToken, _)> = None;
+-        for &(root_tok, managed_info) in &clean_roots {
+-            let (off, req_len) = if let Some((_, _)) = managed_info {
++        for &(root_tok, managed) in &clean_roots {
++            let cpu_gen = g.root_cpu_write_gen.get(&root_tok.id).copied().unwrap_or(0);
++            let (off, req_len) = if managed {
+                 match g.root_dirty_byte_range.get(&root_tok.id).copied() {
+                     Some(Some((s, e))) if e > s => (s, e - s),
+                     _ => (0u64, u64::MAX),
+@@ -13112,7 +13192,7 @@ fn batch_commit_impl(
+             } else {
+                 (0u64, u64::MAX)
+             };
+-            match g.backend.prepare_gpu_visible_range(root_tok, off, req_len) {
++            let (ptr, len) = match g.backend.prepare_gpu_visible_range(root_tok, off, req_len) {
+                 Ok(Some((ptr, len))) => {
+                     prof_clean_bytes = prof_clean_bytes.saturating_add(len as u64);
+                     if prof_ts_va != 0 {
+@@ -13126,19 +13206,24 @@ fn batch_commit_impl(
+                             root_tok.kind,
+                             len as u64,
+                             coh,
+-                            managed_info.is_some(),
++                            managed,
+                         ));
+                     }
+-                    pending_cleans.push((root_tok, managed_info, ptr, len));
+-                }
+-                Ok(None) => {
+-                    pending_cleans.push((root_tok, managed_info, 0, 0));
++                    (ptr, len)
+                 }
++                Ok(None) => (0, 0),
+                 Err(e) => {
+                     clean_err = Some((root_tok, e));
+                     break;
+                 }
+-            }
++            };
++            pending_cleans.push(PendingClean {
++                root_id: root_tok.id,
++                cpu_gen,
++                managed,
++                ptr,
++                len,
++            });
+         }
+         if clean_roots.capacity() <= 1024 {
+             clean_roots.clear();
+@@ -13155,10 +13240,10 @@ fn batch_commit_impl(
+         // v493: Run ARM64 `dc cvac` strictly OUTSIDE `d.inner.lock()` on macOS tunnel submits
+         // (Phase 1 already pinned every leased resource/root in `g.registry` and `_submit_ioctl_guard`
+         // serializes submits), eliminating multi-ms `d.inner.lock()` stalls on WindowServer `newTex`/`newBuf`.
+-        let has_real_cleans = pending_cleans.iter().any(|&(_, _, ptr, len)| ptr != 0 && len > 0);
++        let has_real_cleans = pending_cleans.iter().any(|c| c.ptr != 0 && c.len > 0);
+         if pin_in_phase1 && has_real_cleans {
+             drop(g);
+-            for &(_, _, ptr, len) in &pending_cleans {
++            for &PendingClean { ptr, len, .. } in &pending_cleans {
+                 if ptr != 0 && len > 0 {
+                     backend_xnu_adreno::clean_dcache_range_unlocked(ptr, len);
+                 }
+@@ -13174,19 +13259,18 @@ fn batch_commit_impl(
+                 return NM_V2_ERR_BACKEND;
+             }
+         } else {
+-            for &(_, _, ptr, len) in &pending_cleans {
++            for &PendingClean { ptr, len, .. } in &pending_cleans {
+                 if ptr != 0 && len > 0 {
+                     backend_xnu_adreno::clean_dcache_range_unlocked(ptr, len);
+                 }
+             }
+         }
+-        for &(root_tok, managed_info, ptr, len) in &pending_cleans {
++        for PendingClean { root_id, cpu_gen, managed, ptr, len } in pending_cleans {
+             if ptr != 0 && len > 0 {
+                 g.backend.record_cpu_clean(len);
+             }
+-            g.root_dirty_byte_range.remove(&root_tok.id);
+-            if let Some((cur_gen, _)) = managed_info {
+-                g.root_cleaned_cpu_gen.insert(root_tok.id, cur_gen);
++            g.finish_cpu_clean(root_id, cpu_gen, managed);
++            if managed {
+                 g.telemetry.cache_clean_calls = g.telemetry.cache_clean_calls.saturating_add(1);
+                 g.telemetry.cache_clean_bytes =
+                     g.telemetry.cache_clean_bytes.saturating_add(len as u64);
+@@ -21920,6 +22004,388 @@ mod tests {
+         nm_v2_device_destroy(dev);
+     }
+ 
++    fn cpu_write_test_buffer(dev: *mut NmV2Device) -> NmResourceToken {
++        let kind = ResourceKind::Buffer as u16;
++        let mut buf = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_alloc(dev, kind, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf),
++            NM_V2_OK
++        );
++        token_from_raw(buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags)
++    }
++
++    fn cpu_write_test_view(dev: *mut NmV2Device, root: NmResourceToken) -> NmResourceToken {
++        let mut info = NmV2ResourceInfo::default();
++        assert_eq!(
++            nm_v2_resource_create_view(
++                dev, root.id, root.generation, root.kind, root.flags, root.kind,
++                512, 1024, 0, 1024, 1, 1024, &mut info,
++            ),
++            NM_V2_OK
++        );
++        token_from_raw(info.token_id, info.token_generation, info.token_kind, info.token_flags)
++    }
++
++    #[test]
++    fn pending_cpu_writes_coalesce_ranges_and_full_writes() {
++        let mut dev = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let buf = cpu_write_test_buffer(dev);
++        let other = cpu_write_test_buffer(dev);
++        let mark_range = |t: NmResourceToken, off, len| {
++            assert_eq!(
++                unsafe {
++                    nm_v2_resource_mark_cpu_written_range(
++                        dev, t.id, t.generation, t.kind, t.flags, off, len,
++                    )
++                },
++                NM_V2_OK
++            );
++        };
++        let d = unsafe { &*dev };
++        let mut g = d.inner.lock().unwrap();
++        for _ in 0..4096 {
++            mark_range(buf, 128, 128);
++            mark_range(buf, 64, 96);
++            mark_range(buf, 1024, 32);
++        }
++        assert_eq!(d.pending.lock().unwrap().writes.len(), 1);
++        d.drain_pending_cpu_writes(&mut g);
++        assert_eq!(g.root_dirty_byte_range[&buf.id], Some((64, 1056)));
++
++        mark_range(buf, 16, 32);
++        for _ in 0..4096 {
++            assert_eq!(
++                nm_v2_resource_mark_cpu_written(dev, buf.id, buf.generation, buf.kind, buf.flags),
++                NM_V2_OK
++            );
++        }
++        mark_range(buf, 2048, 64);
++        assert_eq!(d.pending.lock().unwrap().writes.len(), 1);
++        d.drain_pending_cpu_writes(&mut g);
++        assert_eq!(g.root_dirty_byte_range[&buf.id], None);
++
++        // Holding inner forces a deferred destroy between writes to different tokens.
++        mark_range(buf, 0, 32);
++        assert_eq!(
++            nm_v2_resource_destroy(dev, buf.id, buf.generation, buf.kind, buf.flags),
++            NM_V2_OK
++        );
++        mark_range(other, 64, 32);
++        mark_range(other, u64::MAX, 0);
++        d.drain_pending_destroys(&mut g, false, None);
++        mark_range(buf, 32, 32);
++        d.drain_pending_cpu_writes(&mut g);
++        assert!(!g.root_cpu_write_gen.contains_key(&buf.id));
++        assert!(!g.root_dirty_byte_range.contains_key(&buf.id));
++        assert_eq!(g.cache.owner(buf), metal_plan::CacheOwner::Clean);
++        assert_eq!(g.root_dirty_byte_range[&other.id], Some((64, 96)));
++
++        mark_range(other, u64::MAX, 1);
++        d.drain_pending_cpu_writes(&mut g);
++        assert_eq!(g.root_dirty_byte_range[&other.id], None);
++        drop(g);
++        assert_eq!(
++            nm_v2_resource_destroy(dev, other.id, other.generation, other.kind, other.flags),
++            NM_V2_OK
++        );
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn unlocked_clean_preserves_newer_high_water_write() {
++        let mut dev = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let bufs: Vec<_> = (0..=PENDING_CPU_WRITES_HIGH_WATER)
++            .map(|_| cpu_write_test_buffer(dev))
++            .collect();
++        let d = unsafe { &*dev };
++        let root = bufs[0];
++        for managed in [true, false] {
++            let mut g = d.inner.lock().unwrap();
++            assert_eq!(d.enqueue_cpu_writes([root], Some((64, 128))), NM_V2_OK);
++            d.drain_pending_cpu_writes(&mut g);
++            let snapshot = g.root_cpu_write_gen[&root.id];
++            drop(g);
++
++            // The 257th token drains the second write before the first clean finishes.
++            assert_eq!(d.enqueue_cpu_writes(bufs.iter().copied(), Some((2048, 2112))), NM_V2_OK);
++            let mut g = d.inner.lock().unwrap();
++            assert_ne!(g.root_cpu_write_gen[&root.id], snapshot);
++            g.finish_cpu_clean(root.id, snapshot, managed);
++            assert!(!g.root_cleaned_cpu_gen.contains_key(&root.id));
++            assert_eq!(d.enqueue_cpu_writes([root], Some((512, 576))), NM_V2_OK);
++            d.drain_pending_cpu_writes(&mut g);
++            assert_eq!(g.root_dirty_byte_range[&root.id], Some((64, 2112)));
++            let current = g.root_cpu_write_gen[&root.id];
++            g.finish_cpu_clean(root.id, current, managed);
++            assert!(!g.root_dirty_byte_range.contains_key(&root.id));
++            assert_eq!(g.root_cleaned_cpu_gen.get(&root.id).copied(), managed.then_some(current));
++        }
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn contended_cpu_write_overflow_is_bounded_and_nonblocking() {
++        let mut dev = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let bufs: Vec<_> = (0..2 * PENDING_CPU_WRITES_HIGH_WATER + 1)
++            .map(|_| cpu_write_test_buffer(dev))
++            .collect();
++        let view = cpu_write_test_view(dev, bufs[0]);
++        let dead = cpu_write_test_buffer(dev);
++        assert_eq!(nm_v2_resource_destroy(dev, dead.id, dead.generation, dead.kind, dead.flags), NM_V2_OK);
++        let d = unsafe { &*dev };
++        let (tx, rx) = std::sync::mpsc::channel();
++        std::thread::scope(|scope| {
++            let mut g = d.inner.lock().unwrap();
++            let first = bufs[0];
++            g.root_cleaned_cpu_gen.insert(first.id, 0);
++            let limit = PENDING_CPU_WRITES_HIGH_WATER;
++            assert_eq!(d.enqueue_cpu_writes(bufs[..limit].iter().copied(), Some((8, 16))), NM_V2_OK);
++            let capacity = d.pending.lock().unwrap().writes.capacity();
++            let rest = &bufs[limit..];
++            scope.spawn(move || {
++                let rc = d.enqueue_cpu_writes(rest.iter().copied(), Some((32, 64)));
++                let _ = tx.send(rc);
++            });
++            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)), Ok(NM_V2_OK));
++            assert_eq!(d.enqueue_cpu_writes([view, dead], Some((128, 192))), NM_V2_OK);
++            {
++                let pending = d.pending.lock().unwrap();
++                assert!(pending.overflow_all_dirty);
++                assert!(pending.writes.is_empty());
++                assert!(pending.writes.capacity() <= capacity);
++            }
++            d.drain_pending_cpu_writes(&mut g);
++            assert!(!d.pending.lock().unwrap().overflow_all_dirty);
++            assert!(!d.has_pending_cpu_writes.load(Ordering::Acquire));
++            assert_eq!(g.cache.owner(view), metal_plan::CacheOwner::CpuDirty);
++            assert_eq!(g.cache.owner(dead), metal_plan::CacheOwner::Clean);
++            assert_eq!(g.root_cpu_write_gen.len(), bufs.len());
++            assert_eq!(g.root_dirty_byte_range.len(), bufs.len());
++            for buf in &bufs {
++                assert_eq!(g.cache.owner(*buf), metal_plan::CacheOwner::CpuDirty);
++                assert_eq!(g.root_cpu_write_gen[&buf.id], 1);
++                assert_eq!(g.root_dirty_byte_range[&buf.id], None);
++                assert!(!g.root_cleaned_cpu_gen.contains_key(&buf.id));
++            }
++            g.finish_cpu_clean(first.id, 1, true);
++            assert_eq!(d.enqueue_cpu_writes([first], Some((32, 64))), NM_V2_OK);
++            d.drain_pending_cpu_writes(&mut g);
++            assert_eq!(g.root_dirty_byte_range[&first.id], Some((32, 64)));
++        });
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn cpu_write_overflow_preserves_gpu_invalidation_and_cpu_clean() {
++        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
++        mock.params_flags &= !backend_xnu_adreno::abi::params_flags::OWNED_COHERENT;
++        let dev = device_create_with_backend(XnuAdrenoBackend::new(mock, 1).unwrap());
++        let d = unsafe { &*dev };
++        let unrelated = cpu_write_test_buffer(dev);
++        let view = cpu_write_test_view(dev, unrelated);
++        let written: Vec<_> = (0..=PENDING_CPU_WRITES_HIGH_WATER)
++            .map(|_| cpu_write_test_buffer(dev))
++            .collect();
++        let src = written[PENDING_CPU_WRITES_HIGH_WATER];
++        let dst = written[0];
++        {
++            let mut g = d.inner.lock().unwrap();
++            // The final write overflows the queue. Only src was actually CPU-written
++            // among these GPU-dirty tokens, but the drain can no longer tell which.
++            for tok in [unrelated, view, src] {
++                g.cache.mark_gpu_written(tok);
++            }
++            assert_eq!(d.enqueue_cpu_writes(written.iter().copied(), Some((8, 16))), NM_V2_OK);
++            assert!(d.pending.lock().unwrap().overflow_all_dirty);
++            d.drain_pending_cpu_writes(&mut g);
++            for tok in [unrelated, view, src] {
++                assert_eq!(g.cache.owner(tok), metal_plan::CacheOwner::GpuDirty);
++            }
++            assert_eq!(g.cache.owner(dst), metal_plan::CacheOwner::CpuDirty);
++            assert_eq!(g.root_cpu_write_gen[&src.id], 1);
++            assert_eq!(g.root_dirty_byte_range[&src.id], None);
++        }
++
++        let dirty = |t: NmResourceToken| {
++            nm_v2_resource_is_self_gpu_dirty(dev, t.id, t.generation, t.kind, t.flags)
++        };
++        assert_eq!((dirty(unrelated), dirty(view)), (1, 1));
++        assert_eq!(
++            nm_v2_resource_prepare_cpu_read(dev, view.id, view.generation, view.kind, view.flags),
++            NM_V2_OK
++        );
++        assert_eq!((dirty(unrelated), dirty(view)), (0, 0));
++        {
++            let g = d.inner.lock().unwrap();
++            assert_eq!(g.telemetry.cache_invalidate_calls, 1);
++            assert_eq!(g.cache.owner(unrelated), metal_plan::CacheOwner::CpuDirty);
++        }
++
++        // Cleaning src for a GPU read must leave its independent CPU invalidation pending.
++        let mut batch = core::ptr::null_mut();
++        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
++        assert_eq!(
++            nm_v2_batch_blit_copy_buffer(
++                batch, src.id, src.generation, src.kind, src.flags, 0,
++                dst.id, dst.generation, dst.kind, dst.flags, 0, 64,
++            ),
++            NM_V2_OK
++        );
++        let mut fence = 0;
++        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence), NM_V2_OK);
++        assert_eq!(nm_v2_wait_fence(dev, fence, 1_000_000_000), NM_V2_OK);
++        nm_v2_batch_destroy(batch);
++        assert_eq!(dirty(src), 1);
++        {
++            let g = d.inner.lock().unwrap();
++            assert_eq!(g.telemetry.cache_clean_calls, 2);
++            assert!(!g.root_dirty_byte_range.contains_key(&src.id));
++            assert!(!g.root_dirty_byte_range.contains_key(&dst.id));
++        }
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn pending_cpu_writes_bound_large_batches_without_losing_tokens() {
++        let mut dev = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let kind = ResourceKind::Buffer as u16;
++        let mut bufs = vec![NmV2ResourceInfo::default(); 2 * PENDING_CPU_WRITES_HIGH_WATER + 1];
++        for buf in &mut bufs {
++            assert_eq!(
++                nm_v2_resource_alloc(dev, kind, 4096, 4096, 0, 4096, 1, 4096, 0, buf),
++                NM_V2_OK
++            );
++        }
++        let mark_batch = |infos: &[NmV2ResourceInfo]| {
++            assert_eq!(
++                unsafe { nm_v2_resources_mark_cpu_written_batch(dev, infos.as_ptr(), infos.len()) },
++                NM_V2_OK
++            );
++        };
++        let d = unsafe { &*dev };
++        mark_batch(&vec![bufs[0]; 8192]);
++        {
++            let pending = &d.pending.lock().unwrap().writes;
++            assert_eq!(pending.len(), 1);
++            assert!(pending.capacity() <= PENDING_CPU_WRITES_HIGH_WATER);
++        }
++        mark_batch(&bufs);
++        assert!(d.pending.lock().unwrap().writes.len() <= PENDING_CPU_WRITES_HIGH_WATER);
++        let mut g = d.inner.lock().unwrap();
++        d.drain_pending_cpu_writes(&mut g);
++        assert_eq!(d.pending.lock().unwrap().writes.capacity(), 0);
++        for buf in &bufs {
++            assert_eq!(g.root_dirty_byte_range[&buf.token_id], None);
++        }
++        drop(g);
++        for buf in bufs {
++            assert_eq!(
++                nm_v2_resource_destroy(dev, buf.token_id, buf.token_generation, kind, buf.token_flags),
++                NM_V2_OK
++            );
++        }
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn late_cpu_write_after_deferred_view_destroy_preserves_gpu_dirty_root() {
++        let mut dev = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let root = cpu_write_test_buffer(dev);
++        let view = cpu_write_test_view(dev, root);
++        let d = unsafe { &*dev };
++        let mut g = d.inner.lock().unwrap();
++        g.cache.mark_gpu_written(root);
++        assert_eq!(nm_v2_resource_destroy(dev, view.id, view.generation, view.kind, view.flags), NM_V2_OK);
++        assert_eq!(d.pending.lock().unwrap().destroys, [view]);
++        assert_eq!(
++            nm_v2_resource_mark_cpu_written(dev, view.id, view.generation, view.kind, view.flags),
++            NM_V2_OK
++        );
++        d.drain_pending_destroys(&mut g, false, None);
++        assert!(g.registry.get_live(view).is_err());
++        assert!(g.registry.get_live(root).is_ok());
++        assert_eq!(g.cache.owner(root), metal_plan::CacheOwner::GpuDirty);
++        assert_eq!(g.cache.owner(view), metal_plan::CacheOwner::Clean);
++        assert!(g.root_cpu_write_gen.is_empty());
++        assert!(g.root_dirty_byte_range.is_empty());
++        assert!(!g.view_to_root.contains_key(&view.id));
++        assert!(d.pending.lock().unwrap().writes.is_empty());
++        drop(g);
++        nm_v2_device_destroy(dev);
++    }
++
++    #[test]
++    fn deferred_destroy_cannot_resurrect_cpu_write_metadata() {
++        let mut dev = core::ptr::null_mut();
++        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
++        let root = cpu_write_test_buffer(dev);
++        let view = cpu_write_test_view(dev, root);
++        let sibling = cpu_write_test_view(dev, root);
++        let mark = |t: NmResourceToken| {
++            assert_eq!(
++                nm_v2_resource_mark_cpu_written(dev, t.id, t.generation, t.kind, t.flags),
++                NM_V2_OK
++            );
++        };
++        let destroy = |t: NmResourceToken| {
++            assert_eq!(
++                nm_v2_resource_destroy(dev, t.id, t.generation, t.kind, t.flags),
++                NM_V2_OK
++            );
++        };
++
++        // Holding inner forces destroy down the contended try_lock path.
++        let d = unsafe { &*dev };
++        let mut g = d.inner.lock().unwrap();
++        mark(NmResourceToken {
++            generation: view.generation.wrapping_add(1),
++            ..view
++        });
++        assert_eq!(
++            unsafe {
++                nm_v2_resource_mark_cpu_written_range(
++                    dev, view.id, view.generation, view.kind, view.flags, 64, 128,
++                )
++            },
++            NM_V2_OK
++        );
++        destroy(view);
++        assert_eq!(d.pending.lock().unwrap().destroys, [view]);
++        mark(view); // This late full write must not widen the earlier valid range.
++        d.drain_pending_destroys(&mut g, false, None);
++        d.drain_pending_cpu_writes(&mut g);
++        assert!(!g.root_cpu_write_gen.contains_key(&view.id));
++        assert!(!g.root_dirty_byte_range.contains_key(&view.id));
++        assert_eq!(g.cache.owner(view), metal_plan::CacheOwner::Clean);
++        // Only the valid write survives on the live root, at its root-relative offset.
++        assert_eq!(g.root_cpu_write_gen[&root.id], 1);
++        assert_eq!(g.root_dirty_byte_range[&root.id], Some((576, 704)));
++
++        mark(root);
++        destroy(root);
++        d.drain_pending_destroys(&mut g, false, None);
++        assert!(g.registry.get_live(root).is_err());
++        assert!(g.registry.get_live(sibling).is_ok());
++        // Late notifications include a still-registered view whose root is gone.
++        for tok in [view, root, sibling] {
++            mark(tok);
++        }
++        d.drain_pending_cpu_writes(&mut g);
++        assert!(g.root_cpu_write_gen.is_empty());
++        assert!(g.root_dirty_byte_range.is_empty());
++        for tok in [view, root, sibling] {
++            assert_eq!(g.cache.owner(tok), metal_plan::CacheOwner::Clean);
++        }
++        drop(g);
++        destroy(sibling);
++        nm_v2_device_destroy(dev);
++    }
++
+     #[test]
+     fn test_cd88bp_lock_split_batch_pools_pending_destroys_and_pin_disarm() {
+         let mut dev: *mut NmV2Device = core::ptr::null_mut();
+@@ -21999,7 +22465,7 @@ mod tests {
+             });
+             handle.join().expect("worker must complete while d.inner is held");
+             assert!(d.has_pending_destroys.load(Ordering::Acquire));
+-            assert_eq!(d.pending_destroys.lock().unwrap().len(), 12);
++            assert_eq!(d.pending.lock().unwrap().destroys.len(), 12);
+         }
+ 
+         // 3. `nm_v2_device_memory_stats` drains `pending_destroys` atomically in one batch.
+@@ -22009,7 +22475,7 @@ mod tests {
+         {
+             let d = unsafe { &*dev };
+             assert!(!d.has_pending_destroys.load(Ordering::Acquire));
+-            assert!(d.pending_destroys.lock().unwrap().is_empty());
++            assert!(d.pending.lock().unwrap().destroys.is_empty());
+         }
+ 
+         // 4. Commit a batch with a queued pending destroy, verify Phase 1/3 drains it,
+diff --git a/tools/compare_hazard_reads.py b/tools/compare_hazard_reads.py
+new file mode 100644
+index 0000000..cfac407
+--- /dev/null
++++ b/tools/compare_hazard_reads.py
+@@ -0,0 +1,36 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Compare two release builds of the metal-plan bench_hazard_reads example."""
++from argparse import ArgumentParser
++from pathlib import Path
++from statistics import median
++from subprocess import check_output
++
++
++def main():
++    parser = ArgumentParser(description=__doc__)
++    parser.add_argument("baseline", type=Path)
++    parser.add_argument("candidate", type=Path)
++    args = parser.parse_args()
++    builds = [args.baseline.resolve(), args.candidate.resolve()]
++    observations = [{}, {}]
++    reference = None
++    for pair in range(7):
++        for index in (pair % 2, 1 - pair % 2):
++            counts = {}
++            for row in check_output([builds[index]], text=True).splitlines():
++                name, time, barriers = row.split()
++                counts[name] = int(barriers.removeprefix("barriers="))
++                observations[index].setdefault(name, []).append(int(time.removeprefix("median_ns=")))
++            if reference is None:
++                reference = counts
++            if not counts or counts != reference:
++                raise SystemExit(f"Barrier counts changed in {builds[index]}: {counts} vs {reference}")
++    print("workload baseline_ns candidate_ns change_percent barriers")
++    for name, count in reference.items():
++        before, after = (median(obs[name]) for obs in observations)
++        print(name, before, after, f"{100*(after/before-1):+.1f}", count)
++
++
++if __name__ == "__main__":
++    main()
